@@ -33,6 +33,9 @@ class FakeSet:
         self.master = self._track("Main", "master")
         self.plugins = {"Vital": "query:Plugins#Vital"}
         self.default_names = {}        # a user's default preset can give a new device another name
+        self.sources = {}              # track name -> the peak in dBFS its sound has before any gain device
+        self.gain_effect = {}          # track name -> how much of a gain change reaches the meter (1 = all of it)
+        self.watched, self.measured_while_playing = None, False
         self.plugin_device_names = {}  # a plugin's device can be called something other than its browser entry
         self.sent, self.fail_on, self._next = [], {}, 0
 
@@ -192,6 +195,44 @@ class FakeSet:
 
     def _do_get_transport(self, params):
         return {"tempo": self.tempo, "is_playing": self.playing, "current_song_time": self.playhead}
+
+    def _do_set_current_song_time(self, params):
+        self.playhead = float(params["time"])
+        return {"current_song_time": self.playhead}
+
+    def _do_start_playback(self, params):
+        self.playing = True
+        return {"is_playing": True}
+
+    def _do_stop_playback(self, params):
+        self.measured_while_playing = self.playing
+        self.playing = False
+        return {"is_playing": False}
+
+    def peak(self, track):
+        """What the track's meter shows while playing: its sound plus its gain devices."""
+        source = self.sources.get(track["name"].split("-", 1)[-1] if track["kind"] == "return" else track["name"])
+        if source is None:
+            return None
+        gain = sum(p["value"] for d in track["devices"] for p in d["parameters"] if p["unit"] == "dB" and p["name"] in ("Gain", "Output"))
+        level = source + gain * self.gain_effect.get(track["name"], 1.0)
+        return None if level < -70 else round(min(level, 6.0), 2)
+
+    def _do_watch_meters(self, params):
+        if params["action"] == "start":
+            self.watched = [self._at(item) for item in params["tracks"]] if "tracks" in params else self.tracks + self.returns
+            self.heard = {}
+            return {"watching": len(self.watched), "floor_db": -70.0}
+        assert self.watched is not None, "No meter watch is running"
+        rows = []
+        for track in self.watched:
+            kind = "return" if track in self.returns else "track"
+            level = self.peak(track) if self.measured_while_playing else None
+            rows.append({"name": track["name"], "target_id": track["id"], "track_type": kind,
+                         "track_index": (self.returns if kind == "return" else self.tracks).index(track),
+                         "left_db": level, "right_db": level, "peak_db": level, "below_floor": level is None})
+        self.watched = None
+        return {"seconds": 1.0, "floor_db": -70.0, "ceiling_db": 6.0, "tracks": rows}
 
     def _do_set_song_settings(self, params):
         self.tempo = params["tempo"]

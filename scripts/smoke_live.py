@@ -102,6 +102,15 @@ class Smoke:
             self.cursor = result["cursor"]
             return f"cursor {self.cursor}"
 
+        def meter_watch():
+            # Nothing plays, so nothing is heard: this checks that the main
+            # track's meters can be watched and let go again.
+            self.send("watch_meters", {"action": "start", "tracks": [{"track_type": "master"}]})
+            result = self.send("watch_meters", {"action": "stop"})
+            if len(result["tracks"]) != 1:
+                raise RuntimeError(f"watched the main track, got {len(result['tracks'])} tracks back")
+            return f"main track watched for {result['seconds']} s, range {result['floor_db']:g} to {result['ceiling_db']:g} dBFS"
+
         def spec_audit():
             # Read-only: an empty spec compared with the open set. Exercises
             # the batched reads the session builder is made of.
@@ -119,6 +128,7 @@ class Smoke:
         self.check("batch of two reads", batch_of_reads)
         self.check("snapshot narrowed to one section", scoped_snapshot)
         self.check("session spec audit", spec_audit)
+        self.check("meter watch", meter_watch)
         self.check("change feed cursor", change_cursor)
 
     # ── through the MCP tool layer ───────────────────────────────────────────

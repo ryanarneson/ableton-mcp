@@ -33,6 +33,11 @@ class FakeLive:
         if command == "get_structure":
             tracks = [{"name": "Bass", "track_index": 0, "track_type": "track", "target_id": "a", "kind": "midi", "color_index": 1}]
             return {"tracks": tracks, "scenes": []} if self.old_structure else {"tracks": tracks, "returns": [], "scenes": []}
+        if command == "watch_meters":
+            if params["action"] == "start":
+                return {"watching": 1, "floor_db": -70.0}
+            rows = [] if getattr(self, "deaf", False) else [{"name": "Main", "track_type": "master", "peak_db": None, "below_floor": True}]
+            return {"seconds": 0.1, "floor_db": -70.0, "ceiling_db": 6.0, "tracks": rows}
         if command == "get_locators":
             return {"locators": []}
         if command == "get_target_identity":
@@ -108,7 +113,19 @@ def test_read_only_run_sends_no_writes():
     assert _run(live, write=False).failures == 0
     for command, params in live.sent:
         commands = [item["command"] for item in params["operations"]] if command == "batch" else [command]
-        assert all(name.startswith("get_") for name in commands)
+        assert all(name.startswith("get_") or name == "watch_meters" for name in commands)       # watching meters changes nothing
+
+
+def test_the_meter_watch_is_started_and_let_go():
+    live = FakeLive()
+    assert _run(live, write=False).failures == 0
+    assert [params["action"] for command, params in live.sent if command == "watch_meters"] == ["start", "stop"]
+
+
+def test_a_meter_watch_that_reports_no_track_fails_the_run():
+    live = FakeLive()
+    live.deaf = True
+    assert _run(live, write=False).failures == 1
 
 
 def test_a_failing_batch_fails_the_run():

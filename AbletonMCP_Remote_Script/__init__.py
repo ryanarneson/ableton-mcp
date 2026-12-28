@@ -49,7 +49,7 @@ EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.14.1"
+SCRIPT_VERSION = "1.15.0"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -148,6 +148,7 @@ INTEGRATION_COMMANDS = {
     # batch opens an undo step only when one of its items writes.
     "batch": ("_cmd_batch", False),
     "get_changes": ("_cmd_get_changes", False),
+    "watch_meters": ("_cmd_watch_meters", False),
     "edit_arrangement_clip": ("_cmd_edit_arrangement_clip", True),
     "reload_script": ("_cmd_reload_script", False),
 
@@ -259,6 +260,12 @@ def values_equal(left, right):
     return same_live_object(left, right)
 
 
+# Live's meter value runs straight with level: 0 is -70 dBFS (or quieter),
+# 1 is +6 dBFS. Measured on Live 12.4.1 with a 1 kHz tone at ten levels.
+METER_FLOOR_DB = -70.0
+METER_SPAN_DB = 76.0
+METER_WATCH_ACTIONS = ("start", "read", "stop")
+METER_WATCH_MAX_TRACKS = 256
 AUTOMATION_CURVES = ("linear", "hold", "sqrt", "squared", "log")
 AUTOMATION_MAX_POINTS = 512
 AUTOMATION_MAX_EVENTS = 4096
@@ -795,6 +802,10 @@ class AbletonMCP(ControlSurface):
             self._teardown_passive_listeners()
         except Exception as e:
             self.log_message("Passive listener teardown error: " + str(e))
+        try:
+            self._stop_meter_watch()
+        except Exception as e:
+            self.log_message("Meter watch teardown error: " + str(e))
         
         # Stop the server
         if self.server:
@@ -2321,7 +2332,25 @@ class AbletonMCP(ControlSurface):
     def _cmd_edit_arrangement_clip(self, params):
         # Seen on Live 12.4: copying a clip into the arrangement takes the
         # playhead with it. Put it back, unless the song is playing.
-        return self._keeping_playhead(lambda: self._edit_arrangement_clip(params))
+        song = self._song
+        if getattr(song, "is_playing", False):
+            return self._edit_arrangement_clip(params)
+        home = self._playhead_home()
+        result = self._keeping_playhead(lambda: self._edit_arrangement_clip(params))
+        # Seen on Live 12.4.1: creating a clip moves the playhead to the
+        # clip's start a moment after the call returns, undoing the line
+        # above. So the answer waits two ticks and puts it back again.
+        state = {"ticks": 0}
+        def settle():
+            if not getattr(song, "is_playing", False) and abs(float(song.current_song_time) - home) > 1e-3:
+                moved_to = float(song.current_song_time)
+                song.current_song_time = home
+                self._playhead_return = (home, moved_to, _command_clock())
+        def step():
+            state["ticks"] += 1
+            settle()
+            return result if state["ticks"] >= 2 else _WAIT_FOR_TICK
+        return DeferredOperation(step, lambda failed: settle(), max_ticks=4)
 
     def _playhead_home(self):
         """Where the playhead is to be put back to. A write to it shows a tick
@@ -4899,6 +4928,84 @@ class AbletonMCP(ControlSurface):
         self.__class__ = getattr(module, type(self).__name__)
         return {"script_version": module.SCRIPT_VERSION, "previous_version": previous,
                 "commands": len(module.SCRIPT_CAPABILITIES)}
+
+    # ── Meters ────────────────────────────────────────────────────────────────
+
+    def _stop_meter_watch(self):
+        watch, self._meter_watch = getattr(self, "_meter_watch", None), None
+        for entry in (watch or {}).get("entries", ()):
+            for side, listener in entry["listeners"].items():
+                try:
+                    if getattr(entry["track"], "output_meter_%s_has_listener" % side)(listener):
+                        getattr(entry["track"], "remove_output_meter_%s_listener" % side)(listener)
+                except Exception:
+                    pass                      # the track is gone; so is its listener
+
+    def _cmd_watch_meters(self, params):
+        """Keep the highest meter reading of each watched track, from start until read or stop."""
+        if set(params) - {"action", "tracks", "reset"}:
+            raise ValueError("Unknown meter watch field")
+        action = params.get("action")
+        if action not in METER_WATCH_ACTIONS:
+            raise ValueError("action must be one of: " + ", ".join(METER_WATCH_ACTIONS))
+        if action == "start":
+            wanted = params.get("tracks")
+            if wanted is None:
+                chosen = [(kind, index, track) for kind in ("track", "return", "master")
+                          for index, track in enumerate(self._track_list(kind)) if getattr(track, "has_audio_output", False)]
+            else:
+                if not isinstance(wanted, list) or not wanted or len(wanted) > METER_WATCH_MAX_TRACKS:
+                    raise ValueError("tracks must be a list of 1 to %d tracks" % METER_WATCH_MAX_TRACKS)
+                chosen = []
+                for item in wanted:
+                    if not isinstance(item, dict) or set(item) - {"track_index", "track_type"}:
+                        raise ValueError("Each of tracks is {track_index, track_type}")
+                    track, kind, index = self._resolve_track(item)
+                    if not getattr(track, "has_audio_output", False):
+                        raise ValueError("Track %r has no audio output to meter" % track.name)
+                    chosen.append((kind, index, track))
+            self._stop_meter_watch()
+            entries = []
+            for kind, index, track in chosen[:METER_WATCH_MAX_TRACKS]:
+                entry = {"track": track, "kind": kind, "left": 0.0, "right": 0.0, "listeners": {}}
+                for side in ("left", "right"):
+                    def heard(entry=entry, side=side):
+                        try:
+                            value = float(getattr(entry["track"], "output_meter_" + side))
+                        except Exception:
+                            return
+                        if value > entry[side]:        # also false for NaN
+                            entry[side] = value
+                    getattr(track, "add_output_meter_%s_listener" % side)(heard)
+                    entry["listeners"][side] = heard
+                entries.append(entry)
+            self._meter_watch = {"entries": entries, "started": _command_clock()}
+            return {"watching": len(entries), "floor_db": METER_FLOOR_DB}
+        watch = getattr(self, "_meter_watch", None)
+        if not watch:
+            raise ValueError("No meter watch is running; start one first")
+        if not isinstance(params.get("reset", False), bool):
+            raise ValueError("reset must be true or false")
+        def level(value):
+            return None if value <= 0.0 else round(METER_FLOOR_DB + METER_SPAN_DB * min(value, 1.0), 2)
+        rows = []
+        for entry in watch["entries"]:
+            found = [index for index, track in enumerate(self._track_list(entry["kind"])) if same_live_object(track, entry["track"])]
+            if not found:
+                continue                       # deleted while watched
+            left, right = level(entry["left"]), level(entry["right"])
+            heard = [value for value in (left, right) if value is not None]
+            rows.append(self._target_record(entry["track"], track_type=entry["kind"], track_index=found[0], left_db=left,
+                                            right_db=right, peak_db=max(heard) if heard else None, below_floor=not heard))
+        result = {"seconds": round(_command_clock() - watch["started"], 3), "floor_db": METER_FLOOR_DB,
+                  "ceiling_db": METER_FLOOR_DB + METER_SPAN_DB, "tracks": rows}
+        if action == "stop":
+            self._stop_meter_watch()
+        elif params.get("reset"):
+            for entry in watch["entries"]:
+                entry["left"] = entry["right"] = 0.0
+            watch["started"] = _command_clock()
+        return result
 
     def _cmd_get_changes(self, params):
         """Events after the caller's cursor, without removing them."""

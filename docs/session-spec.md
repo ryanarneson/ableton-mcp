@@ -43,6 +43,7 @@ New tracks are added after the existing ones, in the order of the spec. Tracks c
 | `automation` | list of automation lanes |
 | `state_table` | a table of states turned into automation |
 | `manual` | list of strings: steps this tool cannot do, repeated in every report |
+| `measure` | the stretch that is played to measure levels: `{"from": time, "seconds": n, "tolerance_db": 0.5}`. Required when a track has a `level` |
 
 `note` is allowed in any object and is ignored. Any other unknown field is an error.
 
@@ -65,6 +66,7 @@ New tracks are added after the existing ones, in the order of the spec. Tracks c
 | `monitoring` | `in`, `auto` or `off` |
 | `sends` | `{"return name": level}` |
 | `devices` | list of devices, in chain order |
+| `level` | the peak the track should reach at its output: `{"peak_db": -12}`. See Levels. Also for returns |
 
 Return tracks take `name`, `color_index`, `volume_db`, `panning`, `mute` and `devices`. `master` takes `volume_db`, `panning` and `devices`.
 
@@ -130,3 +132,33 @@ A state table is the shorter way to write automation that moves between a few na
 - `curve` shapes a row's fades.
 - `end` is required: the last state is held until then.
 - `"locators": true` also places a locator named after each state.
+
+## Levels
+
+A level target says what peak a track should reach at its output, after its devices and fader, in dBFS:
+
+```json
+"measure": {"from": "12:30", "seconds": 30},
+"tracks": [
+  {"name": "Drone", "kind": "midi",
+   "devices": [{"plugin": "Vital"}, {"device": "Utility", "name": "Level"}],
+   "level": {"peak_db": -12}}
+]
+```
+
+Levels are read from Live's meters, and meters only move while Live plays. So they are a step of their own, not part of `audit` or `build` (both say "not checked: levels"):
+
+```
+ableton-mcp-session levels spec.json          # play the window, compare each peak with its target
+ableton-mcp-session levels spec.json --set    # also turn the gain devices, then play once more to confirm
+```
+
+The tool is `stage_levels`, with `apply` for `--set`.
+
+- `measure.from` and `measure.seconds` (at most 300) say what is played. Pick a stretch where every track with a target sounds at the level the target means. The set is heard while it plays.
+- A track within `tolerance_db` (0.5 unless given) of its target is `ok`.
+- With `--set`, a track that is off has one device turned by the difference: the device named `Level` and its parameter `Output` (a Utility), unless `level` says otherwise with `device` and `parameter`. The window is then played once more and the new peak reported.
+- The gain device should be the last thing that changes the level. If something after it holds the level (a limiter, a compressor), the peak does not follow the gain; that is reported as `off` with the reason, and not tried again.
+- A track that made no sound is `silent` and left alone. A gain that is automated is left alone too.
+- Fader automation moves the peak. Measure where the fader is where the target assumes it to be.
+- The meter reads from -70 to +6 dBFS and is Live's peak meter: steady material reads within about 0.1 dB, a very short transient can read low, and it is not a true-peak or loudness figure.

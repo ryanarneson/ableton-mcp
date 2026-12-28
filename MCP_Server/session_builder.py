@@ -18,6 +18,9 @@ import re
 import sys
 
 BATCH = 32
+METER_FLOOR_DB, METER_CEILING_DB = -70.0, 6.0          # what Live's meters can show
+LEVEL_TOLERANCE_DB = 0.5
+LEVELS_NOT_CHECKED = "levels (they are read from the meters while Live plays: run the levels action)"
 AUTOMATION_BATCH = 8
 AUTOMATION_SAMPLES = 8
 PHASES = ("song", "structure", "devices", "settings", "locators", "automation")
@@ -201,8 +204,8 @@ def _check_device(check, device, where):
 
 
 def _check_track(check, track, where, section):
-    allowed = {"tracks": ("name", "kind", "color_index", "volume_db", "panning", "mute", "output", "input", "monitoring", "sends", "devices"),
-               "returns": ("name", "color_index", "volume_db", "panning", "mute", "devices"),
+    allowed = {"tracks": ("name", "kind", "color_index", "volume_db", "panning", "mute", "output", "input", "monitoring", "sends", "devices", "level"),
+               "returns": ("name", "color_index", "volume_db", "panning", "mute", "devices", "level"),
                "master": ("volume_db", "panning", "devices")}[section]
     required = {"tracks": ("name", "kind"), "returns": ("name",), "master": ()}[section]
     if not check.keys(track, where, allowed, required):
@@ -241,6 +244,14 @@ def _check_track(check, track, where, section):
                     check.number(value, place, 0, 1)
     for index, device in check.items(track.get("devices", []), where + ".devices"):
         _check_device(check, device, "%s.devices[%d]" % (where, index))
+    if "level" in track and section != "master":
+        place = where + ".level"
+        if check.keys(track["level"], place, ("peak_db", "device", "parameter"), ("peak_db",)):
+            if "peak_db" in track["level"]:
+                check.number(track["level"]["peak_db"], place + ".peak_db", METER_FLOOR_DB, METER_CEILING_DB)
+            for key in ("device", "parameter"):
+                if key in track["level"]:
+                    check.text(track["level"][key], "%s.%s" % (place, key))
 
 
 def _check_parameter(check, parameter, where):
@@ -332,7 +343,7 @@ def _check_state_table(check, table, tempo, not_regular):
 def parse_spec(data):
     """Check a spec and return it with every optional part filled in. Raises SpecError."""
     check = _Check()
-    if not check.keys(data, "", ("name", "tempo", "tracks", "returns", "master", "locators", "automation", "state_table", "manual")):
+    if not check.keys(data, "", ("name", "tempo", "tracks", "returns", "master", "locators", "automation", "state_table", "manual", "measure")):
         raise SpecError(check.problems)
     tempo = data.get("tempo")
     if tempo is not None and not check.number(tempo, "tempo", 20, 999):
@@ -368,12 +379,23 @@ def parse_spec(data):
         _check_state_table(check, data["state_table"], nominal, not_regular)
     for index, step in check.items(data.get("manual", []), "manual"):
         check.text(step, "manual[%d]" % index)
+    targets = [track for section in ("returns", "tracks") for track in data.get(section, []) if isinstance(track, dict) and "level" in track]
+    window = data.get("measure")
+    if window is not None and check.keys(window, "measure", ("from", "seconds", "tolerance_db"), ("from", "seconds")):
+        if "from" in window:
+            check.time(window["from"], "measure.from", nominal)
+        if "seconds" in window and check.number(window["seconds"], "measure.seconds") and not 0 < window["seconds"] <= 300:
+            check.bad("measure.seconds", "must be above 0 and at most 300")
+        if "tolerance_db" in window and check.number(window["tolerance_db"], "measure.tolerance_db") and not 0 < window["tolerance_db"] <= 12:
+            check.bad("measure.tolerance_db", "must be above 0 and at most 12")
+    elif window is None and targets:
+        check.bad("measure", "is required when a track has a level target: {\"from\": time, \"seconds\": how long to play}")
     if check.problems:
         raise SpecError(check.problems)
     return {"name": data.get("name"), "tempo": None if tempo is None else float(tempo),
             "tracks": list(data.get("tracks", [])), "returns": list(data.get("returns", [])), "master": data.get("master"),
             "locators": list(data.get("locators", [])), "automation": list(data.get("automation", [])),
-            "state_table": data.get("state_table"), "manual": list(data.get("manual", []))}
+            "state_table": data.get("state_table"), "manual": list(data.get("manual", [])), "measure": data.get("measure")}
 
 
 def load_spec(path):
@@ -933,6 +955,8 @@ def audit(spec, send):
             skipped.append("automation (Live is playing; it can only be read while stopped)")
         else:
             found += automation_differences(spec, state, live)
+    if _level_targets(spec):
+        skipped.append(LEVELS_NOT_CHECKED)
     return _report(spec, state, found, skipped=skipped)
 
 
@@ -1056,7 +1080,135 @@ def build(spec, send):
             skipped.append("automation (the build stopped before it)")
         else:
             found += automation_differences(spec, state, live)
+    if _level_targets(spec):
+        skipped.append(LEVELS_NOT_CHECKED)
     return _report(spec, state, found, applied, failed, skipped)
+
+
+# ── levels ───────────────────────────────────────────────────────────────────
+
+def _level_targets(spec):
+    return [(section, track, label) for section, track, label in _wanted_tracks(spec) if section != "master" and track.get("level")]
+
+
+def _turn_gain(live, detail, level, change):
+    """Turn a track's gain device by `change` dB. Returns the reason it could not be done, or None."""
+    name, parameter_name = level.get("device", "Level"), level.get("parameter", "Output")
+    chain = detail["chain"].get("devices", []) if "error" not in detail["chain"] else []
+    devices = [device for device in chain if device.get("name") == name]
+    if len(devices) != 1:
+        return "the track has %s device named '%s' to turn" % ("no" if not devices else "more than one", name)
+    parameters = [p for p in devices[0].get("parameters", []) if p.get("name") == parameter_name]
+    if not parameters:
+        return "'%s' has no parameter named '%s'; it has: %s" % (name, parameter_name, ", ".join(p["name"] for p in devices[0].get("parameters", [])))
+    parameter = parameters[0]
+    if parameter.get("automation"):
+        return "'%s' %s is automated in Live, and a fixed value would switch that automation off" % (name, parameter_name)
+    now = _display_number(parameter.get("display"))
+    if now is None or now[1] != "db":
+        return "'%s' %s reads %r, which is not a level in dB" % (name, parameter_name, parameter.get("display"))
+    try:
+        live.send("set_device_parameter_value", dict(
+            _address(detail["row"]), target_id=detail["row"].get("target_id"), device_path=devices[0]["device_path"],
+            device_id=devices[0]["target_id"], parameter_index=parameter["parameter_index"],
+            parameter_id=parameter["parameter_id"], display_value="%.2f dB" % (now[0] + change)))
+    except Exception as error:
+        return "the gain would have to turn by %+.1f dB to %.1f dB: %s" % (change, now[0] + change, error)
+    return None
+
+
+def levels(spec, send, apply=False, sleep=None):
+    """Measure the tracks that have a level target; with apply, turn each one's
+    gain device by the difference and measure again. Plays the set to do it."""
+    from . import level_meter
+    targets = _level_targets(spec)
+    if not targets:
+        raise Refused(["the spec has no level targets: give a track \"level\": {\"peak_db\": n} and the spec a \"measure\" window"])
+    live = _Live(send)
+    state = read_state(spec, live)
+    problems = _problems(spec, state)
+    if state["playing"]:
+        problems.append("Stop playback first: measuring starts and stops Live itself")
+    if problems:
+        raise Refused(problems)
+    window = spec["measure"]
+    tolerance = float(window.get("tolerance_db", LEVEL_TOLERANCE_DB))
+    start, seconds = beats(window["from"], spec["tempo"] or state["tempo"]), float(window["seconds"])
+    rows, present = [], []
+    for section, track, label in targets:
+        row = {"where": label, "target_db": float(track["level"]["peak_db"]), "found_db": None, "off_by_db": None, "status": "missing"}
+        detail = state["detail"].get((section, track["name"]))
+        if detail is None:
+            row["reason"] = "the track is not in the set yet; build first"
+        else:
+            present.append((row, detail, track["level"]))
+        rows.append(row)
+
+    def measure(items):
+        if not items:
+            return
+        try:
+            report = level_meter.measure(send, seconds, start, [_address(detail["row"]) for _, detail, _ in items], sleep)
+        except level_meter.Refused as error:
+            raise Refused([str(error)])
+        heard = {(t["track_type"], t["track_index"]): t.get("peak_db") for t in report["tracks"]}
+        for row, detail, _ in items:
+            found = heard.get((detail["row"]["track_type"], detail["row"]["track_index"]))
+            row["found_db"] = found
+            if found is None:
+                row["status"], row["off_by_db"] = "silent", None
+                row["reason"] = "nothing sounded on it above %g dBFS while it played" % METER_FLOOR_DB
+            else:
+                row["off_by_db"] = round(found - row["target_db"], 2)
+                row["status"] = "ok" if abs(row["off_by_db"]) <= tolerance else "off"
+                row.pop("reason", None)
+
+    measure(present)
+    applied = []
+    if apply:
+        turned = []
+        for item in present:
+            row, detail, level = item
+            if row["status"] != "off":
+                continue
+            change = round(row["target_db"] - row["found_db"], 2)
+            reason = _turn_gain(live, detail, level, change)
+            if reason:
+                row["status"], row["reason"] = "stuck", reason
+            else:
+                turned.append((item, row["found_db"], change))
+        measure([item for item, _, _ in turned])
+        for (row, detail, level), was, change in turned:
+            row["was_db"], row["change_db"] = was, change
+            name = "%s %s" % (level.get("device", "Level"), level.get("parameter", "Output"))
+            if row["status"] == "ok":
+                row["status"] = "set"
+            elif row["status"] == "off":
+                row["reason"] = ("the level did not follow the gain (turned %+.1f dB, moved %+.1f dB): something after "
+                                 "'%s' is holding it" % (change, row["found_db"] - was, level.get("device", "Level")))
+            if row["found_db"] is not None:
+                applied.append({"where": row["where"], "what": "%s turned by %+.1f dB; the peak went from %.1f to %.1f dBFS"
+                                % (name, change, was, row["found_db"])})
+    return {"spec": spec["name"], "complete": all(row["status"] in ("ok", "set") for row in rows),
+            "window": {"from_beat": start, "seconds": seconds, "tolerance_db": tolerance}, "levels": rows, "applied": applied}
+
+
+def describe_levels(report):
+    """A levels report as lines a person can read."""
+    tolerance = report["window"]["tolerance_db"]
+    lines = ["%s: levels %s (played %g s from beat %g)" % (report["spec"] or "session", "match" if report["complete"] else "do NOT match yet",
+                                                          report["window"]["seconds"], report["window"]["from_beat"])]
+    lines += ["  did   %s: %s" % (item["where"], item["what"]) for item in report["applied"]]
+    for row in report["levels"]:
+        if row["found_db"] is None:
+            lines.append("  %s %s: wanted %.1f dBFS; %s" % ("STUCK" if row["status"] != "missing" else "diff ", row["where"], row["target_db"], row.get("reason", "")))
+            continue
+        off = row["off_by_db"]
+        verdict = "within %g dB" % tolerance if row["status"] in ("ok", "set") else "%.1f dB too %s" % (abs(off), "loud" if off > 0 else "quiet")
+        lines.append("  %s %s: peak is %.1f dBFS, wanted %.1f (%s)%s" % (
+            "ok   " if row["status"] in ("ok", "set") else "STUCK" if row["status"] == "stuck" else "diff ", row["where"],
+            row["found_db"], row["target_db"], verdict, "; " + row["reason"] if row.get("reason") else ""))
+    return "\n".join(lines)
 
 
 # ── command line ─────────────────────────────────────────────────────────────
@@ -1080,12 +1232,16 @@ def describe(report):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Build the open Live set from a session spec, or audit it against one.")
-    parser.add_argument("action", choices=("audit", "build", "check"),
-                        help="audit: compare, change nothing. build: write what differs. check: only check the spec file.")
+    parser.add_argument("action", choices=("audit", "build", "check", "levels"),
+                        help="audit: compare, change nothing. build: write what differs. check: only check the spec file. "
+                             "levels: play the spec's measure window and compare each track's peak with its target.")
     parser.add_argument("spec", help="path to the spec (JSON)")
     parser.add_argument("--target", help="a named Live from targets.json (default: ABLETON_TARGET or this machine)")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
+    parser.add_argument("--set", action="store_true", help="with levels: turn each track's gain device to reach its target")
     options = parser.parse_args(argv)
+    if options.set and options.action != "levels":
+        parser.error("--set goes with the levels action")
     try:
         spec = load_spec(options.spec)
         if options.action == "check":
@@ -1096,14 +1252,17 @@ def main(argv=None):
             os.environ["ABLETON_TARGET"] = options.target
         from . import server
         connection = server.get_ableton_connection()
-        report = (build if options.action == "build" else audit)(spec, connection.send_command)
+        if options.action == "levels":
+            report = levels(spec, connection.send_command, apply=options.set)
+        else:
+            report = (build if options.action == "build" else audit)(spec, connection.send_command)
     except SpecError as error:
         print("\n".join(["The spec has problems:"] + ["  " + problem for problem in error.problems]), file=sys.stderr)
         return 2
     except Refused as error:
         print("\n".join(["Nothing was written:"] + ["  " + problem for problem in error.problems]), file=sys.stderr)
         return 2
-    print(json.dumps(report, indent=2) if options.json else describe(report))
+    print(json.dumps(report, indent=2) if options.json else (describe_levels if options.action == "levels" else describe)(report))
     return 0 if report["complete"] else 1
 
 

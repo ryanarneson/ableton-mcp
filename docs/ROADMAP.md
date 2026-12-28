@@ -95,6 +95,14 @@ For what the API cannot do. Each route needs a spike before it is promised.
 - Hard stops: project sample rate and buffer size (Live preferences); plugins that expose neither parameters nor a writable preset format; installing or licensing plugins.
 
 ## Phase 6 — Hearing, measuring, export
+Done first, because the guide trial showed levels matter most (script 1.15.0, 77 tools):
+- Live's track meters read as dBFS. The meter value runs straight with level: dB = 76 x value - 70, so 0 is -70 dBFS or quieter and 1 is +6. Measured on Live 12.4.1 with a 1 kHz tone at ten levels from 0 to -60 dBFS; every reading was within 0.05 dB. `output_meter_level` lags and is not used.
+- `watch_meters` keeps each track's highest reading through meter listeners (the script has no clock of its own between commands). `measure_levels` plays a stretch and reports the peaks. Same on Mac and PC, no audio routing, nothing recorded.
+- A spec can give a track a peak to reach; `stage_levels` / `ableton-mcp-session levels --set` turns its gain device by the difference and confirms.
+- Found on the way: creating an Arrangement clip moves the playhead to the clip's start a moment after the call returns, so putting it back at once was undone. `edit_arrangement_clip` now waits two ticks and puts it back again.
+- Not possible this way: gain reduction of a compressor (the API does not expose it), true peak, loudness. Those need audio, which is the rest of this phase.
+
+Still to do:
 - Listening loop that works on both Mac and PC with no manual routing each time. Today's capture is macOS-only, so prefer a Max for Live tap device (included in Suite, same on both) or resample-track capture.
 - Whole-file measurement with no length limit: integrated and short-term LUFS, true peak, loudness range, correlation.
 - Bounce via real-time resample capture (Live has no export API). For a final export the user presses Export; the MCP sets the range and then checks the file (rate, bit depth, headroom, tails, loudness, name).
