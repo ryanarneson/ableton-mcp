@@ -1,4 +1,4 @@
-"""Pure MIDI transform preview extracted from PR #146; no Live or telemetry access."""
+"""Pure MIDI transform preview extracted from PR #146; no Live access."""
 
 from __future__ import annotations
 

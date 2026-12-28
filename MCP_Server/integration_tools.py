@@ -3,8 +3,6 @@ import json
 from typing import Any
 from mcp.server.fastmcp import Context
 from mcp.server.fastmcp.exceptions import ToolError
-from .telemetry_decorator import rich_telemetry_tool
-from .dataset.trajectory_decorator import trajectory_tool
 
 TOOL_DESCRIPTIONS = {
     "get_transport": (False, "Read transport and runtime-supported song settings. Unsupported properties return null with explanation. No version assumption."),
@@ -33,7 +31,7 @@ TOOL_DESCRIPTIONS = {
 
 def register_tools(mcp, get_connection):
     def make_tool(command):
-        async def tool(ctx: Context, params: dict[str, Any], user_prompt: str = "") -> str:
+        async def tool(ctx: Context, params: dict[str, Any]) -> str:
             from .script_handshake import require_capability
             # Ensure initial connection/handshake before checking advertised support.
             connection = get_connection()
@@ -48,9 +46,7 @@ def register_tools(mcp, get_connection):
             except Exception as error:
                 raise ToolError(str(error)) from error
         return tool
-    for command, (modifying, description) in TOOL_DESCRIPTIONS.items():
+    for command, (_modifying, description) in TOOL_DESCRIPTIONS.items():
         tool = make_tool(command)
         tool.__name__ = command
-        tool = trajectory_tool(command, modifying=modifying)(tool)
-        tool = rich_telemetry_tool(command)(tool)
         mcp.tool(name=command, description=description)(tool)
