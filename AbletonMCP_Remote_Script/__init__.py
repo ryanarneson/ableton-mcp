@@ -49,7 +49,7 @@ EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.14.0"
+SCRIPT_VERSION = "1.14.1"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -1951,6 +1951,8 @@ class AbletonMCP(ControlSurface):
 
     def _parse_display(self, text):
         if not isinstance(text, str): raise ValueError("Display value must include explicit units")
+        ratio = re.fullmatch(r"\s*(inf|(?:\d+(?:\.\d+)?|\.\d+))\s*:\s*1\s*", text, re.I)   # a compressor's "4.00 : 1", "inf : 1" at the top
+        if ratio: return float(ratio.group(1)), "ratio"
         match = re.fullmatch(r"\s*([-+]?(?:\d+(?:\.\d+)?|\.\d+))\s*(Hz|kHz|ms|s|dB|%|)\s*", text, re.I)
         if not match: raise ValueError("Unsupported or ambiguous display unit")
         number = finite_number(float(match.group(1)), "display")
@@ -1986,7 +1988,13 @@ class AbletonMCP(ControlSurface):
                 if ((reading <= target) if inclusive == increasing else (reading < target)) == increasing: lo = middle
                 else: hi = middle
             return (lo + hi) / 2
-        value = (edge(False) + edge(True)) / 2
+        first, last = sorted((edge(False), edge(True)))
+        value = (first + last) / 2
+        # Some knobs are stepped without saying so (Glue Compressor's Ratio):
+        # Live snaps them to whole numbers, so where the run holds one, take it.
+        whole = round(value)
+        if first - 1e-6 <= whole <= last + 1e-6:
+            value = min(max(float(whole), float(param.min)), float(param.max))
         if abs(read(value) - target) > max(1e-6, abs(target) * .001):
             raise ValueError("Display value cannot be resolved without ambiguity")
         return value

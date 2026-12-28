@@ -100,3 +100,15 @@ def test_the_temporary_clip_is_removed_when_the_locator_fails(policy):
             operation.close(True)             # as the command dispatcher does
             raise
     assert song.tracks[0].made == [(800.0, 4.0)] and song.tracks[0].arrangement_clips == []
+
+
+def test_a_cue_sheet_starting_at_beat_zero_leaves_the_playhead_where_it_was(policy):
+    """The run a session build makes: beat 0 first, then in and past the song, one straight after another."""
+    rs, inst, song = make([("Keys", True)])
+    for name, beat in [("Emergence", 0.0), ("Minor", 24.0), ("Cold", 600.0), ("Minor again", 24.0), ("Ends", 1440.0)]:
+        operation = inst._create_locator(name, beat)
+        if not isinstance(operation, dict):
+            settle(rs, song, operation)
+    for _ in range(3):
+        song.tick()
+    assert song.current_song_time == 8.0 and len(song.cue_points) == 4

@@ -78,7 +78,7 @@ A track of the wrong kind that already has the name is reported and left as it i
 |---|---|
 | `device` | one of Live's own devices, by its name in the browser: `"Utility"`, `"EQ Eight"`, `"Compressor"` |
 | `plugin` | a third-party plugin, by its name in Live's plugin browser. Exactly one of `device` and `plugin` |
-| `name` | the name the device is given, and found by. Needed when a track has two of the same device |
+| `name` | the name the device is given, and found by. Needed when a track has two of the same device. Not for plugins: Live keeps a plugin device's own name, so a plugin is found by its plugin name |
 | `parameters` | `{"parameter name": value}`, with names as `get_device_chain` lists them |
 | `properties` | `{"setting": value}` for settings that are not parameters, as `get_device_properties` lists them. Text chooses an option by name |
 | `sidechain` | `{"from": track name, "channel": "Post FX", "on": true}` |

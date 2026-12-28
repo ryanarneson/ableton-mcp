@@ -84,7 +84,12 @@ _SCALES = {"khz": (1000.0, "hz"), "ms": (0.001, "s")}
 
 
 def _display_number(text):
-    match = _DISPLAY.fullmatch(text) if isinstance(text, str) else None
+    if not isinstance(text, str):
+        return None
+    ratio = re.fullmatch(r"\s*(inf|(?:\d+(?:\.\d+)?|\.\d+))\s*:\s*1\s*", text, re.I)           # a compressor's "4.00 : 1"
+    if ratio:
+        return float(ratio.group(1)), "ratio"
+    match = _DISPLAY.fullmatch(text)
     if not match:
         return None
     scale, unit = _SCALES.get(match.group(2).lower(), (1.0, match.group(2).lower()))
@@ -174,6 +179,9 @@ def _check_device(check, device, where):
     for key in ("device", "plugin", "name"):
         if key in device:
             check.text(device[key], "%s.%s" % (where, key))
+    if "plugin" in device and "name" in device:
+        check.bad(where + ".name", "cannot be given to a plugin: Live keeps a plugin device's own name. Leave it out; "
+                  "the plugin is found by its plugin name")
     for key, value in (device.get("parameters") or {}).items() if isinstance(device.get("parameters", {}), dict) else ():
         check.level(value, "%s.parameters.%s" % (where, key))
     for key in ("parameters", "properties"):
@@ -489,16 +497,22 @@ def _match_devices(wanted, chain):
     """Which chain position holds each wanted device (None: not there). By its
     name first, then by the name a freshly inserted one has."""
     taken, matches = set(), [None] * len(wanted)
+    def take(index, fits):
+        for position, found in enumerate(chain):
+            if position not in taken and fits(found):
+                matches[index] = position
+                taken.add(position)
+                return
     for use_default in (False, True):
         for index, device in enumerate(wanted):
-            if matches[index] is not None:
-                continue
-            name = _device_names(device)[1 if use_default else 0]
-            for position, found in enumerate(chain):
-                if position not in taken and found.get("name") == name:
-                    matches[index] = position
-                    taken.add(position)
-                    break
+            if matches[index] is None:
+                name = _device_names(device)[1 if use_default else 0]
+                take(index, lambda found: found.get("name") == name)
+    # A plugin's device may not carry the name its browser entry has, and
+    # Live will not rename it: what is left is matched by being a plugin.
+    for index, device in enumerate(wanted):
+        if matches[index] is None and "plugin" in device:
+            take(index, lambda found: "PluginDevice" in str(found.get("class_name", "")))
     return matches
 
 
@@ -701,7 +715,7 @@ def _track_settings(section, track, where, detail, state, automated):
 def _device_settings(device, label, found, properties, sidechain, target, automated):
     name = _device_names(device)[0]
     target = dict(target, device_path=found["device_path"], device_id=found["target_id"])
-    if found.get("name") != name:
+    if found.get("name") != name and "plugin" not in device:
         yield _Diff("settings", label, "name", name, found.get("name"), ("edit_device", dict(target, action="rename", name=name)),
                     "renamed to '%s'" % name)
     parameters = found.get("parameters", [])
@@ -946,7 +960,7 @@ def _find_plugins(spec, state, live):
 
 
 def _load_plugin(live, fix, uris):
-    """Load a plugin at the end of a track's chain and give it the wanted name."""
+    """Load a plugin onto a track and confirm that one new device appeared."""
     address = {"track_index": fix["track_index"], "track_type": fix["track_type"]}
     before = live.send("get_device_chain", dict(address))
     live.send("load_browser_item", dict(address, item_uri=uris[fix["plugin"]]))
@@ -955,9 +969,6 @@ def _load_plugin(live, fix, uris):
     fresh = [device for device in after.get("devices", []) if device["target_id"] not in known]
     if len(fresh) != 1:
         raise RuntimeError("the plugin was sent to Live but %d new devices appeared on the track" % len(fresh))
-    if fresh[0].get("name") != fix["name"]:
-        live.send("edit_device", dict(address, target_id=fix["target_id"], action="rename", name=fix["name"],
-                                      device_path=fresh[0]["device_path"], device_id=fresh[0]["target_id"]))
 
 
 def _apply(live, diffs, applied, uris, size):

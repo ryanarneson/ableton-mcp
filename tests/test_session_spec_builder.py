@@ -57,6 +57,7 @@ def audit(live, data=None):
     ({"tracks": [{"name": "A", "kind": "midi", "devices": [{"device": "Utility", "plugin": "Vital"}]}]}, "tracks[0].devices[0]"),
     ({"tracks": [{"name": "A", "kind": "midi", "devices": [{"name": "Trim"}]}]}, "tracks[0].devices[0]"),
     ({"tracks": [{"name": "A", "kind": "midi", "volume_db": "loud"}]}, "tracks[0].volume_db"),
+    ({"tracks": [{"name": "A", "kind": "midi", "devices": [{"plugin": "Vital", "name": "Pad"}]}]}, "tracks[0].devices[0].name"),
     ({"tracks": [{"name": "A", "kind": "midi", "monitoring": "on"}]}, "tracks[0].monitoring"),
     ({"tempo": 0}, "tempo"),
     ({"locators": [{"time": "1:75", "name": "X"}]}, "locators[0].time"),
@@ -271,6 +272,23 @@ def test_automation_in_live_that_the_spec_does_not_ask_for_is_reported_not_overr
             "reason": "the parameter is automated in Live, and a fixed value would switch that automation off"} in report["differences"]
 
 
+def test_a_plugin_whose_device_has_another_name_is_not_loaded_twice(live):
+    """Live does not keep a new name on a plugin device, so it is found by being a plugin."""
+    live.plugin_device_names["Vital"] = "Vital Audio Vital"
+    assert build(live)["complete"]
+    live.sent.clear()
+    assert build(live)["applied"] == []
+    assert [d["class_name"] for d in live.named("Drone")["devices"]] == ["PluginDevice", "Compressor"]
+
+
+def test_two_of_one_plugin_on_a_track_are_both_loaded_once(live):
+    data = spec()
+    data["tracks"][1]["devices"] = [{"plugin": "Vital"}, {"plugin": "Vital"}]
+    assert build(live, data)["complete"]
+    live.sent.clear()
+    assert build(live, data)["applied"] == [] and len(live.named("Drone")["devices"]) == 2
+
+
 # ── refusals before anything is written ──────────────────────────────────────
 
 def test_a_missing_plugin_stops_the_build_before_any_write(live):
@@ -394,3 +412,9 @@ def test_the_example_spec_in_the_repository_is_well_formed():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     spec_ = sb.load_spec(os.path.join(root, "examples", "session-spec-example.json"))
     assert len(sb.lanes_from_state_table(spec_["state_table"], spec_["tempo"])) == 3
+
+
+@pytest.mark.parametrize("wanted, found, same", [
+    ("1.5 : 1", "1.50 : 1", True), ("2:1", "2.00 : 1", True), ("4 : 1", "1.50 : 1", False), ("1.5 : 1", "1.5 dB", False)])
+def test_ratios_are_compared_as_numbers(wanted, found, same):
+    assert sb.same_display(wanted, found) is same
