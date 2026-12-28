@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Smoke test against a real, running Ableton Live. Run by hand; not part of pytest.
+
+    uv run python scripts/smoke_live.py            # read-only checks
+    uv run python scripts/smoke_live.py --write    # also create a scratch track
+
+--write appends one MIDI track named "MCP smoke test", writes three notes into
+it and reads them back. It then tries to delete the track; deletion is off by
+default in the safety policy (docs/integration-safety.md), so the track is
+usually left behind for you to delete. Use an empty or throwaway set.
+
+Honours ABLETON_HOST / ABLETON_PORT, so it also covers "Live on the other
+machine". Exits 0 when every check passes, 1 otherwise.
+"""
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir))
+
+from MCP_Server import server  # noqa: E402
+from MCP_Server.remote_script_install import EXPECTED_REMOTE_SCRIPT_VERSION  # noqa: E402
+
+SCRATCH_NAME = "MCP smoke test"
+SCRATCH_NOTES = [
+    {"pitch": 60, "start_time": 0.0, "duration": 0.5, "velocity": 100},
+    {"pitch": 64, "start_time": 1.0, "duration": 0.5, "velocity": 90},
+    {"pitch": 67, "start_time": 2.0, "duration": 0.5, "velocity": 80},
+]
+
+
+class Smoke:
+    def __init__(self, send):
+        self.send = send
+        self.failures = 0
+
+    def check(self, label, fn):
+        """Run one check. fn returns a short detail string, or raises."""
+        try:
+            detail = fn()
+        except Exception as error:  # report every failure, keep going
+            self.failures += 1
+            print(f"FAIL  {label}: {error}")
+            return None
+        print(f"ok    {label}{': ' + detail if detail else ''}")
+        return detail
+
+    # ── read-only ────────────────────────────────────────────────────────────
+    def read_checks(self):
+        def script_version():
+            info = self.send("get_script_info")
+            version = info.get("script_version")
+            if version != EXPECTED_REMOTE_SCRIPT_VERSION:
+                raise RuntimeError(
+                    f"Live has Remote Script {version}, this checkout expects "
+                    f"{EXPECTED_REMOTE_SCRIPT_VERSION}; reinstall it and restart Live")
+            return f"{version}, {len(info.get('capabilities') or [])} capabilities"
+
+        def session():
+            info = self.send("get_session_info")
+            return (f"{info['tempo']} BPM, {info['track_count']} tracks, "
+                    f"{info['return_track_count']} returns")
+
+        def overview():
+            result = self.send("get_tracks_overview", {"limit": 8})
+            return f"{len(result.get('tracks') or [])} tracks listed"
+
+        def transport():
+            result = self.send("get_transport", {})
+            if not isinstance(result, dict) or not result:
+                raise RuntimeError("empty transport response")
+            return ""
+
+        def identity():
+            record = self.send("get_target_identity", {"track_index": 0, "track_type": "master"})
+            if not record.get("target_id"):
+                raise RuntimeError("no target_id for the master track")
+            return ""
+
+        self.check("Remote Script version matches", script_version)
+        self.check("session info", session)
+        self.check("tracks overview", overview)
+        self.check("transport", transport)
+        self.check("target identity", identity)
+
+    # ── write ────────────────────────────────────────────────────────────────
+    def write_checks(self):
+        created = {}
+
+        def create():
+            record = self.send("edit_structure", {
+                "action": "create_track", "kind": "midi",
+                "name": SCRATCH_NAME, "clip_length": 4.0})
+            if record.get("name") != SCRATCH_NAME:
+                raise RuntimeError(f"track name came back as {record.get('name')!r}")
+            created.update(record)
+            return f"track index {record['track_index']}"
+
+        def notes_round_trip():
+            index = created["track_index"]
+            self.send("add_notes_to_clip", {
+                "track_index": index, "clip_index": 0, "notes": SCRATCH_NOTES})
+            kept = self.send("get_clip_notes", {"track_index": index, "clip_index": 0})["notes"]
+            sent = sorted((n["pitch"], n["start_time"]) for n in SCRATCH_NOTES)
+            got = sorted((n["pitch"], n["start_time"]) for n in kept)
+            if got != sent:
+                raise RuntimeError(f"sent {sent}, Live kept {got}")
+            return f"{len(kept)} notes read back"
+
+        def cleanup():
+            try:
+                self.send("edit_structure", {
+                    "action": "delete_track",
+                    "track_index": created["track_index"],
+                    "target_id": created["target_id"]})
+            except Exception as error:
+                # Refusal is the default policy, not a failure of the fork.
+                return (f"NOT deleted ({error}); delete track "
+                        f"'{SCRATCH_NAME}' in Live by hand")
+            return "scratch track deleted"
+
+        if self.check("create scratch MIDI track with a clip", create) is None:
+            return
+        self.check("write notes and read them back", notes_round_trip)
+        self.check("clean up", cleanup)
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--write", action="store_true",
+                        help="also create a scratch track and round-trip notes")
+    args = parser.parse_args(argv)
+
+    logging.getLogger().setLevel(logging.WARNING)  # the server logs every command at INFO
+    print(f"Live at {server.ABLETON_HOST}:{server.ABLETON_PORT}")
+    try:
+        connection = server.get_ableton_connection()
+    except Exception as error:
+        print(f"FAIL  connect: {error}")
+        return 1
+
+    smoke = Smoke(connection.send_command)
+    smoke.read_checks()
+    if args.write:
+        smoke.write_checks()
+    connection.disconnect()
+
+    print("PASSED" if not smoke.failures else f"FAILED ({smoke.failures} check(s))")
+    return 1 if smoke.failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

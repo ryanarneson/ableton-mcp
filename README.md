@@ -16,6 +16,87 @@ Prompt-assisted music production, end-to-end track creation, and Live session an
 
 ---
 
+## Running this fork
+
+This is a personal fork: no telemetry, not published to PyPI. The `uvx ableton-mcp` commands further down this README install the **upstream** build, not this code. Use the steps below instead. They are the same on the Mac and the PC.
+
+**1. Get the code**
+
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and git, then:
+
+```bash
+git clone git@github.com:ryanarneson/ableton-mcp.git
+cd ableton-mcp
+git remote add upstream https://github.com/ahujasid/ableton-mcp.git
+```
+
+**2. Point the MCP client at the checkout**
+
+Replace `/path/to/ableton-mcp` with the absolute path of the clone.
+
+Claude Code:
+
+```bash
+claude mcp remove AbletonMCP -s user    # only if the upstream build was registered
+claude mcp add -s user AbletonMCP -- uv run --all-extras --directory /path/to/ableton-mcp ableton-mcp
+```
+
+Claude Desktop (`claude_desktop_config.json`):
+
+```json
+{
+    "mcpServers": {
+        "AbletonMCP": {
+            "command": "uv",
+            "args": ["run", "--all-extras", "--directory", "/path/to/ableton-mcp", "ableton-mcp"]
+        }
+    }
+}
+```
+
+`--all-extras` installs numpy, scipy and soundfile so the audio analysis tools work; drop it if you don't want them. Restart the client afterwards.
+
+**3. Install the Remote Script from the checkout**
+
+```bash
+uv run --directory /path/to/ableton-mcp ableton-mcp-install-script --list-targets   # preview
+uv run --directory /path/to/ableton-mcp ableton-mcp-install-script
+```
+
+Then restart Live and select **AbletonMCP** under **Settings → Link, Tempo & MIDI → Control Surface** (Input and Output: None). An existing script that differs is backed up to `__init__.py.bak` first.
+
+**4. Check it against Live**
+
+With Live running:
+
+```bash
+uv run python scripts/smoke_live.py            # read-only checks
+uv run python scripts/smoke_live.py --write    # also adds a scratch MIDI track; use a throwaway set
+uv run --all-extras --with pytest pytest -q    # offline suite, no Live needed
+```
+
+A phase of the [roadmap](docs/ROADMAP.md) is done only when the offline suite and the smoke script pass on both machines.
+
+**PC with Claude in WSL, Live on Windows**
+
+- The server in WSL reaches Live on `localhost:9877` only with mirrored networking: set `networkingMode=mirrored` under `[wsl2]` in `%USERPROFILE%\.wslconfig`, then run `wsl --shutdown`.
+- The installer cannot find a Windows User Library from inside WSL, so pass it explicitly. The location is shown in Live under **Settings → Library**, and is often under OneDrive:
+
+```bash
+uv run ableton-mcp-install-script --target "/mnt/c/Users/<you>/OneDrive/Documents/Ableton/User Library/Remote Scripts"
+```
+
+**Pulling upstream fixes**
+
+```bash
+git fetch upstream
+git merge upstream/main    # on a feature branch
+```
+
+Upstream still carries telemetry and the dataset recorder, so expect conflicts in `MCP_Server/server.py`; `tests/test_no_telemetry.py` fails if any of it comes back.
+
+---
+
 ## Quickstart
 
 Three steps: install `uv`, point your MCP client at the server, install the Ableton Remote Script.
@@ -82,6 +163,7 @@ That's it — ask Claude to build something.
 
 ## Table of Contents
 
+- [Running this fork](#running-this-fork)
 - [Quickstart](#quickstart)
 - [Features](#features)
 - [Components](#components)
