@@ -17,9 +17,7 @@ import pytest
 import MCP_Server.server as server
 from MCP_Server.remote_script_install import EXPECTED_REMOTE_SCRIPT_VERSION
 from tests.test_clip_notes import call, fake_conn  # noqa: F401  (fixture)
-from tests.test_clip_notes import (  # noqa: F401  (autouse fixtures)
-    _silence_telemetry, _no_consent_prompt, _script_capabilities_available,
-)
+from tests.test_clip_notes import _script_capabilities_available  # noqa: F401  (autouse fixture)
 from tests.test_remote_script_bridge import _load_script_module
 
 
