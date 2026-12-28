@@ -36,7 +36,7 @@ Baseline: fork of ahujasid/ableton-mcp at v1.5.0 (Remote Script 1.9.0). Target: 
 - Opt-in LAN mode: a config file on the Live machine sets the listen address, an allowlist of client IPs, and a shared secret every connection must present. The protocol has no authentication today.
 - Server side: one setting for the target host, port and secret, so switching between "Live here" and "Live on the PC" is a config change.
 - Make file-path tools safe in remote mode: audio import and file analysis take paths on different machines, so each tool states whose disk it means and refuses ambiguous paths.
-- Audio capture runs where Live runs, not where Claude runs; factor that into the Phase 6 design.
+- Audio capture runs where Live runs, not where Claude runs; factor that into the Phase 6 design. Until then `record_audio` refuses when the target is remote.
 - Test all four combinations that matter: Mac local, PC local, Mac→PC, PC→Mac.
 
 ## Phase 3 — Token and speed

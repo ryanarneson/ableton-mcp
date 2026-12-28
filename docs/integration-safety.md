@@ -14,3 +14,11 @@ New guarded writes use opaque IDs from `get_target_identity` or feature read res
 Batched setters preflight every field and snapshot before writing, use tolerance for numeric readback, and report rollback failures explicitly. Live does not guarantee transactional property writes; an error with `rollback_complete: false` requires inspecting the set before further edits. Automation replacement, warp/loop writes and render/resampling remain deferred.
 
 Modern MIDI additions validate at most 10000 notes before mutation, accept velocity 0..127, and preserve supported extended values. New notes receive new host IDs; existing note IDs are not reused by additive writes. Legacy writes report unsupported fields. Clip-type support is detected at runtime. Offline compatibility tests are not a claim of verification on any particular Live version.
+
+## Who can connect
+
+The Remote Script listens on 127.0.0.1 unless `~/.config/ableton-mcp/remote.json` (or `ABLETON_MCP_REMOTE_CONFIG`) exists on the Live machine. That file must hold exactly `listen` (an IPv4 address), `allow_clients` (a non-empty list of IPv4 addresses) and `secret` (at least 32 characters). A file that is missing a field, has an extra one or cannot be parsed leaves Live on 127.0.0.1 and admits no remote client. The listen address is read when the script loads; the allowlist and secret are read on each connection.
+
+A connection from another machine is closed without a reply unless its address is on the allowlist. An allowed client then gets ten seconds to send `hello`, receive a nonce, and answer with `authenticate`: an HMAC-SHA256 over that nonce and one of its own, keyed with the secret. Live replies with its own HMAC, which the MCP server checks before sending anything else. Any other command before that is answered with `auth_required` and the connection is closed; a wrong proof is answered after a one-second delay and the connection is closed. Connections from 127.0.0.1 skip this, as before.
+
+This authenticates the two ends when they connect. It does not encrypt or sign the commands that follow, so someone able to alter traffic between the machines could still inject commands. The safety policy above applies to remote clients exactly as to local ones.

@@ -86,6 +86,33 @@ A phase of the [roadmap](docs/ROADMAP.md) is done only when the offline suite an
 uv run ableton-mcp-install-script --target "/mnt/c/Users/<you>/OneDrive/Documents/Ableton/User Library/Remote Scripts"
 ```
 
+**Remote mode: Claude on one machine, Live on the other**
+
+By default Live accepts connections from its own machine only, and nothing below is needed. To drive Live from the other machine:
+
+On the machine that runs **Live**:
+
+```bash
+uv run ableton-mcp-remote enable --allow <IP of the Claude machine>
+```
+
+This writes `~/.config/ableton-mcp/remote.json` (listen address, allowlist of client IPs, a new shared secret) and prints the secret. Then restart Live and allow inbound TCP 9877 in that machine's firewall. `uv run ableton-mcp-remote disable` and a Live restart return it to local only.
+
+- Live on Windows, command run in WSL: Live reads the Windows home, so add `--config /mnt/c/Users/<you>/.config/ableton-mcp/remote.json`.
+- Windows firewall, from an elevated PowerShell: `New-NetFirewallRule -DisplayName "AbletonMCP" -Direction Inbound -Protocol TCP -LocalPort 9877 -RemoteAddress <IP of the Claude machine> -Action Allow`.
+
+On the machine that runs **Claude**:
+
+```bash
+uv run ableton-mcp-remote add-target pc --host <IP of the Live machine>    # asks for the secret
+```
+
+This stores the target in `~/.config/ableton-mcp/targets.json`. Set `ABLETON_TARGET=pc` in the MCP client's `env` to drive that Live; remove it to go back to the local one. `ABLETON_TARGET=pc uv run python scripts/smoke_live.py` checks the link, and `uv run ableton-mcp-remote status` shows both files without the secrets.
+
+What the secret does and does not do: a remote client must be on the allowlist and prove it holds the secret before any command is accepted, and Live proves the same back. The secret is never sent, and a recorded exchange cannot be replayed. The commands that follow are **not encrypted or signed**, so use this on a network you trust; across anything else, keep Live local-only and use an SSH tunnel or VPN.
+
+File paths in remote mode: `create_audio_clip` takes a path on the Live machine, in that machine's form (`C:\...` or `/...`); `analyze_audio_file` takes a path on the Claude machine; `record_audio` refuses, because it records the Claude machine's audio, not Live's.
+
 **Pulling upstream fixes**
 
 ```bash
@@ -382,12 +409,13 @@ The system uses a simple JSON-based protocol over TCP sockets:
 - Creating complex musical arrangements might need to be broken down into smaller steps
 - The tool is designed to work with Ableton's default devices and browser items
 - Always save your work before extensive experimentation
+- Live listens on its own machine only unless remote mode is set up (see "Remote mode" above). Local clients are not authenticated: any program on the Live machine can send commands
 
 ---
 
 ## Telemetry
 
-None. This fork removed upstream's anonymous telemetry and dataset recording. The server collects nothing and makes no outbound network calls; its only connection is the local socket to Ableton Live.
+None. This fork removed upstream's anonymous telemetry and dataset recording. The server collects nothing and makes no outbound network calls; its only connection is the socket to Ableton Live (local, or the target you configured in remote mode).
 
 ---
 
