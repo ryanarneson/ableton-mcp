@@ -49,7 +49,7 @@ EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.13.0"
+SCRIPT_VERSION = "1.14.0"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -1975,11 +1975,18 @@ class AbletonMCP(ControlSurface):
         if samples[-1] == samples[0] or any((b < a if increasing else b > a) for a, b in zip(samples, samples[1:])):
             raise ValueError("Nonmonotonic or ambiguous display mapping")
         if not min(samples) <= target <= max(samples): raise ValueError("Display value outside supported range")
-        for _ in range(48):
-            middle = (low + high) / 2
-            if (read(middle) < target) == increasing: low = middle
-            else: high = middle
-        value = (low + high) / 2
+        # A display is rounded ("55 %"), so a run of values shares one reading.
+        # Find both ends of the run and take its middle: the end itself sits
+        # where the reading flips and may read as the neighbour.
+        def edge(inclusive):
+            lo, hi = low, high
+            for _ in range(48):
+                middle = (lo + hi) / 2
+                reading = read(middle)
+                if ((reading <= target) if inclusive == increasing else (reading < target)) == increasing: lo = middle
+                else: hi = middle
+            return (lo + hi) / 2
+        value = (edge(False) + edge(True)) / 2
         if abs(read(value) - target) > max(1e-6, abs(target) * .001):
             raise ValueError("Display value cannot be resolved without ambiguity")
         return value
@@ -1995,7 +2002,7 @@ class AbletonMCP(ControlSurface):
         if not getattr(parameter, "is_enabled", True): raise ValueError("Parameter is disabled")
         if ("value" in params) == ("display_value" in params): raise ValueError("Give exactly one of value or display_value")
         value = (finite_number(params["value"], "parameter", parameter.min, parameter.max) if "value" in params
-                 else self._value_for_display(parameter, params["display_value"]))
+                 else self._automation_display_value(parameter, params["display_value"]))
         if getattr(parameter, "is_quantized", False) and value != int(value): raise ValueError("Quantized value must be an integer")
         return self._transaction([(parameter, "value", value)], lambda: self._parameter_report(parameter))
 
@@ -2308,6 +2315,17 @@ class AbletonMCP(ControlSurface):
         # playhead with it. Put it back, unless the song is playing.
         return self._keeping_playhead(lambda: self._edit_arrangement_clip(params))
 
+    def _playhead_home(self):
+        """Where the playhead is to be put back to. A write to it shows a tick
+        later, so right after a command that put it back it still reads that
+        command's last position; the place it is returning to is the answer."""
+        now = float(self._song.current_song_time)
+        returning = getattr(self, "_playhead_return", None)
+        if (returning is not None and abs(now - returning[1]) < 1e-3
+                and _command_clock() - returning[2] <= CHANGE_ECHO_WINDOW):
+            return returning[0]
+        return now
+
     def _keeping_playhead(self, work):
         song = self._song
         playhead = None if getattr(song, "is_playing", False) else getattr(song, "current_song_time", None)
@@ -2615,9 +2633,16 @@ class AbletonMCP(ControlSurface):
         if not 1 <= limit <= 128:
             raise ValueError("limit must be 1..128")
         tracks, scenes = list(self._song.tracks), list(self._song.scenes)
-        return {"tracks": [self._target_record(t, track_index=i, track_type="track") for i, t in enumerate(tracks[:limit])],
+        returns = list(getattr(self._song, "return_tracks", ()))
+        def colour(track):
+            try: return int(track.color_index)
+            except (AttributeError, RuntimeError, TypeError, ValueError): return None
+        def kind(track):
+            return "midi" if getattr(track, "has_midi_input", False) else "audio"
+        return {"tracks": [self._target_record(t, track_index=i, track_type="track", kind=kind(t), color_index=colour(t)) for i, t in enumerate(tracks[:limit])],
+                "returns": [self._target_record(t, track_index=i, track_type="return", kind="return", color_index=colour(t)) for i, t in enumerate(returns[:limit])],
                 "scenes": [self._target_record(s, scene_index=i) for i, s in enumerate(scenes[:limit])],
-                "truncated": len(tracks) > limit or len(scenes) > limit}
+                "truncated": len(tracks) > limit or len(scenes) > limit or len(returns) > limit}
 
     def _resolve_scene(self, params):
         scenes = self._song.scenes
@@ -2836,6 +2861,11 @@ class AbletonMCP(ControlSurface):
         value = finite_number(param.value, "parameter value")
         display = str(param.str_for_value(value)) if callable(getattr(param, "str_for_value", None)) else str(param)
         out = {"value": value, "min": float(param.min), "max": float(param.max), "display": display}
+        # Only when there is some: a value written to an automated parameter
+        # switches its automation off, so a caller needs to know before writing.
+        automation = self._automation_state(param)
+        if automation not in (None, "none"):
+            out["automation"] = automation
         if unit == "dB":
             match = re.fullmatch(r"\s*(-?inf|[-+]?\d+(?:\.\d+)?)\s*dB\s*", display, re.I)
             if match:
@@ -2909,6 +2939,12 @@ class AbletonMCP(ControlSurface):
             if not isinstance(key, str) or not key.isdigit():
                 raise ValueError("Send keys must be decimal indices")
             send = mixer.sends[strict_index(int(key), "send_index", len(mixer.sends))]
+            if isinstance(value, str):
+                # A level as the send shows it: "-12 dB", or "-inf dB" for off.
+                level = re.fullmatch(r"\s*(-inf|[-+]?(?:\d+(?:\.\d+)?|\.\d+))\s*dB\s*", value, re.I)
+                if not level: raise ValueError("A send level is a number in parameter units or a string such as '-12 dB'")
+                wanted = level.group(1).lower()
+                value = self._value_for_db(send, "-inf" if wanted == "-inf" else float(wanted))
             changes.append((send, "value", finite_number(value, "send", send.min, send.max)))
         for field in ("mute", "solo", "arm"):
             if field in params:
@@ -3659,6 +3695,35 @@ class AbletonMCP(ControlSurface):
             return {"success": True, "time": existing[0].time, "name": existing[0].name, "created": False}
         state = {"phase": "position", "cue": None, "toggled": False}
         before = list(song.cue_points)
+        # Live refuses a playhead past the end of the song, so a locator out
+        # there needs the song made longer first: a temporary clip on any
+        # track does it, and the locator then keeps the song that long.
+        carrier = {"track": None, "before": []}
+        try:
+            length = float(song.song_length)
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            length = None
+        if length is not None and target > length:
+            usable = [t for t in song.tracks if not getattr(t, "is_foldable", False) and not getattr(t, "is_frozen", False)]
+            usable.sort(key=lambda t: not getattr(t, "has_midi_input", False))
+            if not usable:
+                raise CommandFailure("no_carrier", "A locator past the end of the song (beat %g; the song ends at %g) needs a "
+                                     "MIDI or audio track to hold a temporary clip. Add a track, or place a clip that reaches "
+                                     "that beat" % (target, length))
+            carrier["track"], carrier["before"] = usable[0], list(usable[0].arrangement_clips)
+            if getattr(usable[0], "has_midi_input", False):
+                usable[0].create_midi_clip(target, 4.0)
+            else:
+                usable[0].create_audio_clip(self._silence_file(), target)
+            state["phase"] = "extend"
+        def remove_carrier():
+            track = carrier["track"]
+            if track is None:
+                return
+            carrier["track"] = None
+            for clip in list(track.arrangement_clips):
+                if abs(clip.start_time - target) < 1e-3 and not any(same_live_object(clip, old) for old in carrier["before"]):
+                    track.delete_clip(clip)
         def cleanup(failed):
             # A cue toggle has no object-specific delete API. Only undo our cue
             # while both its identity and the stopped playhead remain owned.
@@ -3672,12 +3737,21 @@ class AbletonMCP(ControlSurface):
                             raise CommandFailure("rollback_incomplete", "Created locator could not be safely removed; inspect the set")
                         song.set_or_delete_cue()
             finally:
-                if not song.is_playing and abs(song.current_song_time - target) < 1e-3:
-                    song.current_song_time = original
-                    self._playhead_return = (original, target, _command_clock())
+                try:
+                    if not song.is_playing and abs(song.current_song_time - target) < 1e-3:
+                        song.current_song_time = original
+                        self._playhead_return = (original, target, _command_clock())
+                finally:
+                    remove_carrier()
         def step():
             if song.is_playing:
                 raise CommandFailure("state_changed", "Playback started during locator creation")
+            if state["phase"] == "extend":
+                if float(song.song_length) < target:
+                    return _WAIT_FOR_TICK
+                song.current_song_time = target
+                state["phase"] = "position"
+                return _WAIT_FOR_TICK
             if state["phase"] == "position":
                 if abs(song.current_song_time - target) >= 1e-3:
                     return _WAIT_FOR_TICK
@@ -3697,11 +3771,12 @@ class AbletonMCP(ControlSurface):
             apply_changes([(cue, "name", name)])
             return {"success": True, "time": cue.time, "name": cue.name, "created": True}
         try:
-            song.current_song_time = target
+            if state["phase"] != "extend":
+                song.current_song_time = target
         except Exception:
             cleanup(True)
             raise
-        return DeferredOperation(step, cleanup, max_ticks=20)
+        return DeferredOperation(step, cleanup, max_ticks=30)
 
     def _get_locators(self, params):
         return {"locators": [self._target_record(cue, cue_index=i, time=float(cue.time)) for i, cue in enumerate(self._song.cue_points[:1024])]}
@@ -4760,7 +4835,14 @@ class AbletonMCP(ControlSurface):
         song = self._song
         if getattr(song, "is_playing", False):
             raise ValueError("Stop playback first: reading Arrangement automation moves the playhead while playing is off")
-        home = float(song.current_song_time)
+        try:
+            length = float(song.song_length)
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            length = None
+        if length is not None and max(times) > length:
+            raise ValueError("Live cannot move the playhead past the end of the song, so it cannot be read there: "
+                             "the song ends at beat %g and times goes to %g" % (length, max(times)))
+        home = self._playhead_home()
         state = {"next": 0, "points": []}
         song.current_song_time = times[0]
         def step():

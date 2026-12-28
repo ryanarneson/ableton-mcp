@@ -1,0 +1,132 @@
+# Session specs
+
+A session spec is a JSON file that says what a Live set should contain: tracks, return tracks, devices and their settings, sends, colours, locators and automation. Two tools and one command work from it.
+
+- `audit_session` compares the open set with the spec and changes nothing.
+- `build_session` writes what differs, then checks the result.
+- `ableton-mcp-session check|audit|build spec.json` does the same from a terminal. `check` only checks the file and needs no Live. Add `--target NAME` for a Live on another machine and `--json` for the raw report. The exit code is 0 when the set matches, 1 when it does not, 2 when the spec is wrong or the build was refused.
+
+`examples/session-spec-example.json` is a small complete spec.
+
+## How a build behaves
+
+- **Things are found by name.** A track, return or device that already has the name in the spec is kept, and only settings that differ are written. Building twice writes nothing the second time. A build that stopped part way is continued by running it again.
+- **Nothing is deleted.** Tracks the spec does not name are left alone and listed in the report as `not_in_spec`. Extra devices on a track are ignored.
+- **It refuses before writing** when Live is playing, when a name the spec uses belongs to two tracks in Live, when a send or automation names something that is in neither the spec nor Live, or when a plugin that has to be loaded is not installed. A spec with mistakes is refused with every mistake listed.
+- **Order of work:** tempo, tracks and returns, devices, settings, locators, automation. Each step goes to Live in batches, and each batch is one undo step. After each step the set is read again.
+- **If Live refuses something** the build stops there. The report's `failed` says where and why; `applied` lists what was done before it.
+
+New tracks are added after the existing ones, in the order of the spec. Tracks cannot be moved or grouped through Live's API, so order and groups are not part of a spec.
+
+## The report
+
+| Field | Meaning |
+|---|---|
+| `complete` | `true` when nothing differs and nothing failed |
+| `differences` | each has `where`, `field`, `wanted`, `found`, `fixable`, and a `reason` when it cannot be fixed from here |
+| `applied` | what a build did: `where` and `what` |
+| `failed` | where a build stopped, or `null` |
+| `skipped` | what could not be checked (automation is read only while Live is stopped) |
+| `manual` | the spec's own list of steps for a person |
+| `not_in_spec` | tracks in Live that the spec does not name |
+
+## Top level
+
+| Field | Value |
+|---|---|
+| `name` | a title for the report |
+| `tempo` | BPM. Left out, the set's tempo is kept |
+| `tracks` | list of tracks |
+| `returns` | list of return tracks |
+| `master` | settings for the main track |
+| `locators` | list of `{"time", "name"}` |
+| `automation` | list of automation lanes |
+| `state_table` | a table of states turned into automation |
+| `manual` | list of strings: steps this tool cannot do, repeated in every report |
+
+`note` is allowed in any object and is ignored. Any other unknown field is an error.
+
+**Times** are beats as a number, or a clock string: `"1:30"`, `"1:30.5"`, `"1:02:30"`. Clock strings are converted at the spec's tempo (or the set's, if the spec has none) and are wrong if the tempo changes along the way.
+
+**Values** of parameters, sends and automation points are either a number in the parameter's own units, or text as Live shows it: `"-6 dB"`, `"350 Hz"`, `"1.5 kHz"`, `"40 %"`, `"-inf dB"`. Text is compared with what Live displays, so `"-6 dB"` matches a display of `-6.0 dB`.
+
+## Tracks
+
+| Field | Value |
+|---|---|
+| `name` | required, unique in the spec |
+| `kind` | required: `midi` or `audio`. A bus is an audio track that other tracks send their output to |
+| `color_index` | 0 to 69, Live's palette |
+| `volume_db` | fader level in dB, or `"-inf"` |
+| `panning` | -1 (left) to 1 (right) |
+| `mute` | `true` or `false` |
+| `output` | where the track's audio goes, as Live names it: another track's name, `"Main"`, `"Sends Only"` |
+| `input` | the input source, as Live names it |
+| `monitoring` | `in`, `auto` or `off` |
+| `sends` | `{"return name": level}` |
+| `devices` | list of devices, in chain order |
+
+Return tracks take `name`, `color_index`, `volume_db`, `panning`, `mute` and `devices`. `master` takes `volume_db`, `panning` and `devices`.
+
+A track of the wrong kind that already has the name is reported and left as it is: Live cannot change a track's kind.
+
+**Return names.** Live puts a letter before a return's name: a return named `Hall` shows as `A-Hall`. A spec can use either form anywhere.
+
+## Devices
+
+| Field | Value |
+|---|---|
+| `device` | one of Live's own devices, by its name in the browser: `"Utility"`, `"EQ Eight"`, `"Compressor"` |
+| `plugin` | a third-party plugin, by its name in Live's plugin browser. Exactly one of `device` and `plugin` |
+| `name` | the name the device is given, and found by. Needed when a track has two of the same device |
+| `parameters` | `{"parameter name": value}`, with names as `get_device_chain` lists them |
+| `properties` | `{"setting": value}` for settings that are not parameters, as `get_device_properties` lists them. Text chooses an option by name |
+| `sidechain` | `{"from": track name, "channel": "Post FX", "on": true}` |
+
+A missing device is inserted at the end of the chain and named. A device that is present but in the wrong order is reported, not moved. Devices inside racks are not covered.
+
+Parameter names are Live's, not the labels on the device: Utility's gain is `Output`. A name the device does not have is reported together with the names it does have.
+
+A plugin's parameters are whatever the plugin publishes to Live. Many publish none until they are configured in the plugin's own window, so plugin settings mostly belong in `manual`.
+
+## Automation
+
+```json
+{"track": "Drone Bus", "parameter": "volume",
+ "points": [{"time": "0:00", "value": "-inf dB", "curve": "sqrt"}, {"time": "0:30", "value": "-6 dB"}]}
+```
+
+`parameter` is `"volume"`, `"panning"`, `{"send": "return name"}` or `{"device": "device name", "parameter": "parameter name"}`. A point's `curve` shapes the stretch to the next point: `linear` (default), `hold`, `sqrt`, `squared` or `log`.
+
+Things to know, all found on Live 12.4.1:
+
+- Only regular tracks can be automated. Return and master tracks cannot.
+- The track needs one empty Session slot while the automation is written.
+- **The automation stops just short of its last point.** From there on the parameter reads as it did before. To keep a value, end the lane with a second point of that value at the time it should be held to. State tables do this for you.
+- Automation cannot be removed or listed through Live's API. It is checked by reading the parameter at a few of the spec's times, which moves the playhead and puts it back.
+- A track may be named here without being in `tracks`: a spec can hold only automation for a set that already exists.
+- A fixed value is never written to a parameter that has automation, because Live would switch the automation off. If the spec automates the parameter, the lane is what gets checked. If it does not, the difference is reported and left.
+
+## State tables
+
+A state table is the shorter way to write automation that moves between a few named states.
+
+```json
+"state_table": {
+  "states": [{"name": "Dark", "time": "0:00"},
+             {"name": "Rise", "time": "1:00", "fade": "0:30"},
+             {"name": "Leave", "time": "3:00", "fade": "0:45"}],
+  "end": "4:00",
+  "locators": true,
+  "rows": [
+    {"track": "Drone Bus", "parameter": "volume", "values": ["-inf dB", "-6 dB", "-inf dB"], "curve": "sqrt"},
+    {"track": "Drone", "parameter": {"send": "Hall"}, "values": ["-12 dB", null, "-3 dB"]}
+  ]
+}
+```
+
+- A state starts at its `time`. The move into it starts then and takes its `fade`; without a fade the value steps.
+- Each row has one value per state. `null` means "as in the state before".
+- `curve` shapes a row's fades.
+- `end` is required: the last state is held until then.
+- `"locators": true` also places a locator named after each state.

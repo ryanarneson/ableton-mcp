@@ -63,10 +63,14 @@ Re-scoped on 2026-12-28 against the production guides this fork is for (two albu
 - Not done: Wavetable, Drift and Meld settings were not tried live, though `get_device_properties` will list whatever they expose; a written list of what each third-party plugin exposes.
 - Dropped: loading a device into a single Drum Rack pad (the guides use no Drum Racks).
 
-## Phase 5b — Session builder
-- A spec file describing a session (tracks, buses, returns, devices, parameters, sends, colours), applied in batches and then verified against Live, with a report of differences.
-- A state-table applier that turns per-track tables of levels and parameter values into automation.
-- An audit: compare an open set against its spec without changing it.
+## Phase 5b — Session builder (script 1.14.0)
+Built and checked on Live 12.4.1. The spec format is in `docs/session-spec.md`.
+- Done: a spec file (JSON) describing tracks, buses, returns, devices, parameters, non-parameter settings, sidechains, sends, colours, routing, monitoring, locators and automation. `build_session` writes only what differs, in batches, then reads the set again and reports what still differs. Found by name, so it can be run again after a failure and writes nothing when the set already matches. Never deletes.
+- Done: a state table (states with times and fades, rows of values) turned into automation lanes, with a locator per state on request.
+- Done: `audit_session`, the same comparison without any write, and `ableton-mcp-session check|audit|build` for a terminal.
+- Done on the way, because a real build needed them: sends in dB; `get_structure` lists returns, track kind and colour; locators past the end of the song; dB values on parameters that bottom out at -inf; display values that are rounded ("100 %"); the playhead is put back correctly after several automation reads; parameters report that they are automated.
+- Found: timeline automation written through the carrier clip stops just short of its last point, and the parameter then reads as before. State tables therefore require an `end`. A fixed value written to an automated parameter switches the automation off, so the builder never does that. A user's default preset can rename a device as it is inserted, so a device is named in the same batch that inserts it.
+- Not done: groups (the guides route to buses and use none; the seed-group route stays in Phase 5c), devices inside rack chains, moving a device that is in the wrong order, and a spec written from one of the production guides (to be done from the cleaned-up guides).
 
 ## Phase 5c — Beyond the scripting API
 For what the API cannot do. Each route needs a spike before it is promised.

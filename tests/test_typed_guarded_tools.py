@@ -22,12 +22,12 @@ def call(name, **arguments):
 
 def test_all_guarded_tools_are_registered():
     """Regression: removing telemetry once dropped the registration call."""
-    assert len(DESCRIPTIONS) == 42
+    assert len(DESCRIPTIONS) == 44
     assert set(DESCRIPTIONS) <= set(TOOLS)
 
 
 def test_registered_tool_set_is_the_expected_size():
-    assert len(TOOLS) == 72
+    assert len(TOOLS) == 74
 
 
 @pytest.mark.parametrize("name", sorted(DESCRIPTIONS))
@@ -39,7 +39,8 @@ def test_no_guarded_tool_takes_a_free_form_params_dict(name):
 
 @pytest.mark.parametrize("name", sorted(DESCRIPTIONS))
 def test_every_guarded_tool_matches_a_script_command(name):
-    assert name in _load_script_module().SCRIPT_CAPABILITIES
+    from MCP_Server.integration_tools import SERVER_SIDE_TOOLS
+    assert (name in _load_script_module().SCRIPT_CAPABILITIES) != (name in SERVER_SIDE_TOOLS)
 
 
 def test_schema_carries_names_types_enums_and_required_fields():

@@ -67,3 +67,35 @@ def test_nested_rack_paths_and_bounds(setup):
     with pytest.raises(ValueError): inst._resolve_device({'device_path':[0]*11})
     result=inst._cmd_get_rack({})
     assert result['chains'][0]['devices'][0]['device_path']==[0,0,0]
+
+
+def test_a_db_value_is_found_on_a_parameter_that_bottoms_out_at_minus_infinity(setup):
+    """Compressor Threshold and the faders read '-inf dB' at their lowest
+    value, which is not a number the general display search can step over."""
+    rs, inst, dev, p, args = setup
+    p.min, p.max, p.value = 0.0, 1.0, 1.0
+    p.str_for_value = lambda value: '-inf dB' if value == 0 else '%.2f dB' % (-70 + 76 * value)
+    op = inst._cmd_set_device_parameter_value(dict(args, display_value='-20 dB'))
+    try:
+        op.poll()
+    finally:
+        op.close()
+    assert p.value == pytest.approx(50 / 76.0, abs=1e-3)
+
+
+@pytest.mark.parametrize('text, value', [('100 %', 1.0), ('55 %', 0.55), ('0 %', 0.0)])
+def test_a_display_rounded_to_whole_numbers_can_be_hit(setup, text, value):
+    """Reverb's Dry/Wet reads '55 %': many values share one reading, and the
+    one in the middle of them is taken, not the edge where the reading flips."""
+    rs, inst, dev, p, args = setup
+    p.min, p.max = 0.0, 1.0
+    p.str_for_value = lambda v: '%d %%' % round(v * 100)
+    found = inst._value_for_display(p, text)
+    assert p.str_for_value(found) == text and found == pytest.approx(value, abs=0.004)
+
+
+def test_a_falling_rounded_display_can_be_hit(setup):
+    rs, inst, dev, p, args = setup
+    p.min, p.max = 0.0, 1.0
+    p.str_for_value = lambda v: '%d %%' % round(100 - v * 100)
+    assert inst._value_for_display(p, '25 %') == pytest.approx(0.75, abs=0.004)

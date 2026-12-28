@@ -376,6 +376,8 @@ Once the config file has been set on Claude, and the remote script is running in
 - Set device settings that are not parameters (Roar routing mode, Hybrid Reverb impulse response, EQ Eight mode and others) and feed a compressor's sidechain from another track
 - Set clip properties (loop points, markers, warp mode, gain, pitch), place an audio file on the timeline, replace a Simpler's sample, set track monitoring
 - Check which third-party plugins a build needs are installed before starting (`find_plugins`)
+- Build a whole session from a spec file: tracks, buses, returns, devices and settings, sends, colours, locators and automation, written only where the set differs and then checked (`build_session`, `audit_session`, or `ableton-mcp-session` from a terminal; see [docs/session-spec.md](docs/session-spec.md))
+- Turn a table of states (levels and parameter values per section, with fade times) into automation
 - `get_changes`: what changed in the set since the last look, including edits made by hand in Live
 
 ### Example Commands

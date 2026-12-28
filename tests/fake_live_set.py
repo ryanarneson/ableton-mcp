@@ -57,6 +57,7 @@ class Slot:
 class Track(DeviceHolder):
     def __init__(self, name, devices=()):
         DeviceHolder.__init__(self, name, devices)
+        self.has_midi_input = True
         self._color = PALETTE[0]
         self.clip_slots = [Slot(), Slot()]
         self.arrangement_clips = []
