@@ -136,7 +136,12 @@ def add_target(args) -> int:
     except (ValueError, TargetError) as error:
         print(f"{error}\nNot changing {path}.", file=sys.stderr)
         return 1
-    secret = args.secret or input("Secret shown by `ableton-mcp-remote enable` on the Live machine: ").strip()
+    try:
+        secret = args.secret or input("Secret shown by `ableton-mcp-remote enable` on the Live machine: ").strip()
+    except EOFError:
+        print("\nThere is no keyboard input here to ask on. Pass the secret instead: add --secret <secret>.",
+              file=sys.stderr)
+        return 1
     entry = {"host": args.host, "port": args.port, "secret": secret}
     content = existing or {"targets": {}}
     content["targets"][args.name] = entry

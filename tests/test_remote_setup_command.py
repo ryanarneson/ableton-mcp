@@ -245,3 +245,15 @@ def test_status_can_look_at_a_config_somewhere_else(paths, tmp_path, capsys):
     capsys.readouterr()
     assert run("status", "--config", str(elsewhere)) == 0
     assert "10.0.0.77" in capsys.readouterr().out
+
+
+def test_without_a_terminal_to_ask_on_it_says_to_pass_the_secret(paths, monkeypatch, capsys):
+    """Run from a place with no keyboard input, the prompt cannot be answered."""
+    _, target = paths
+
+    def no_input(prompt):
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", no_input)
+    assert run("add-target", "pc", "--host", "10.0.0.20") != 0
+    assert "--secret" in capsys.readouterr().err and not target.exists()
