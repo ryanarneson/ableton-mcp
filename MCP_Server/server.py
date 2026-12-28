@@ -570,8 +570,47 @@ def create_clip(ctx: Context, track_index: int, clip_index: int, length: float =
         logger.error(f"Error creating clip: {str(e)}")
         return f"Error creating clip: {str(e)}"
 
+def _format_audio_clip_result(result, track_index: int, clip_index: int, requested_warping) -> str:
+    result = result if isinstance(result, dict) else {}
+    length = result.get("length")
+    warped = result.get("warping")
+    text = (f"Created audio clip '{result.get('name', 'clip')}' at track {track_index}, "
+            f"slot {clip_index}")
+    if warped is None:
+        # Older Remote Script: only the length is known.
+        text += f" (length {'?' if length is None else length} beats; warp state not reported)"
+        if requested_warping is not None:
+            text += (". Warning: the warping argument was ignored; update the "
+                     "Remote Script and restart Live")
+        return text
+
+    seconds = result.get("file_seconds")
+    file_beats = result.get("file_beats_at_tempo")
+    tempo = result.get("tempo")
+    text += f" (warping {'on' if warped else 'off'}"
+    if warped and length is not None:
+        text += f", length {length:.4f} beats"
+    if seconds is not None and file_beats is not None:
+        text += f"; the file is {seconds:.3f} s = {file_beats:.4f} beats at {tempo:g} BPM"
+    text += ")"
+
+    if requested_warping is not None and warped != requested_warping:
+        text += (f". Warning: asked for warping {'on' if requested_warping else 'off'} "
+                 f"but Live reports {'on' if warped else 'off'}")
+        if result.get("warping_error"):
+            text += f" ({result['warping_error']})"
+    if warped and requested_warping is None and length is not None and file_beats:
+        drift = (length - file_beats) / file_beats * 100.0
+        if abs(length - file_beats) > 0.01:
+            text += (f". Warning: auto-warp changed the length from {file_beats:.4f} to "
+                     f"{length:.4f} beats, so the clip plays {abs(drift):.1f}% "
+                     f"{'slow' if drift > 0 else 'fast'} against the set. Use "
+                     "warping=false on a fresh slot to keep the file's own timing")
+    return text
+
+
 @mcp.tool()
-def create_audio_clip(ctx: Context, track_index: int, clip_index: int, path: str) -> str:
+def create_audio_clip(ctx: Context, track_index: int, clip_index: int, path: str, warping: bool = None) -> str:
     """
     Create a new audio clip in an audio track's clip slot by importing a file.
 
@@ -584,15 +623,21 @@ def create_audio_clip(ctx: Context, track_index: int, clip_index: int, path: str
     - clip_index: The index of the clip slot to create the clip in
     - path: Absolute path to a supported audio file (e.g. a .wav). The target
       track must be an audio track and the clip slot must be empty.
+    - warping: Leave unset to keep Live's own choice. Live may auto-warp an
+      imported file and round its length to a whole number of bars, which
+      makes it drift against the set. Pass false to keep the file's own
+      timing, or true to force warping on.
+
+    The reply reports whether the clip is warped, its length, and the file's
+    own length, and warns when auto-warp changed the length.
     """
     try:
         ableton = get_ableton_connection()
-        result = ableton.send_command("create_audio_clip", {
-            "track_index": track_index,
-            "clip_index": clip_index,
-            "path": path
-        })
-        return f"Created audio clip '{result.get('name', 'clip')}' at track {track_index}, slot {clip_index} (length {result.get('length', '?')} beats)"
+        params = {"track_index": track_index, "clip_index": clip_index, "path": path}
+        if warping is not None:
+            params["warping"] = warping
+        result = ableton.send_command("create_audio_clip", params)
+        return _format_audio_clip_result(result, track_index, clip_index, warping)
     except Exception as e:
         logger.error(f"Error creating audio clip: {str(e)}")
         return f"Error creating audio clip: {str(e)}"
@@ -652,11 +697,28 @@ def _format_add_notes_result(result, notes, track_index: int, clip_index: int) -
     count = result.get("note_count", len(notes))
     api_used = result.get("api_used", "unknown")
     midi_clip_type = result.get("midi_clip_type")
-    text = (
-        f"Added {count} note(s) to clip at track {track_index}, slot {clip_index} "
-        f"(api_used={api_used}, midi_clip_type="
-        f"{'null' if midi_clip_type is None else midi_clip_type})"
-    )
+    before = result.get("clip_note_count_before")
+    after = result.get("clip_note_count")
+    where = f"clip at track {track_index}, slot {clip_index}"
+    details = (f"(api_used={api_used}, midi_clip_type="
+               f"{'null' if midi_clip_type is None else midi_clip_type})")
+    if before is None or after is None:
+        # Older Remote Script or unreadable clip: only the sent count is known.
+        text = (f"Sent {count} note(s) to {where} {details}. Live did not report "
+                "how many the clip holds; check with get_clip_notes")
+    elif after - before == count:
+        text = f"Added {count} note(s) to {where}; the clip now holds {after} {details}"
+    else:
+        text = (f"Sent {count} note(s) to {where}, but the clip went from {before} to "
+                f"{after} note(s) {details}. Warning: {count - (after - before)} of them "
+                "did not add to the count (a new note replaces an existing note of "
+                "the same pitch that it overlaps)")
+    outside = result.get("notes_outside_clip") or []
+    if outside:
+        listed = ", ".join(f"pitch {n.get('pitch')} at beat {n.get('start_time')}" for n in outside[:10])
+        text += (f". Warning: {len(outside)} note(s) start at or after the clip end "
+                 f"(beat {result.get('clip_end')}) and will not play until the clip is "
+                 f"lengthened: {listed}{' ...' if len(outside) > 10 else ''}")
     ignored = result.get("ignored_fields")
     if ignored:
         text += (
@@ -1070,6 +1132,17 @@ def switch_to_arrangement_view(ctx: Context) -> str:
         return f"Error switching to arrangement view: {str(e)}"
 
 
+def _format_playhead_result(result, requested: float) -> str:
+    actual = result.get("time") if isinstance(result, dict) else None
+    if actual is None:
+        return (f"Requested playhead at beat {requested}; Live did not report "
+                "where it landed. Check get_session_info before relying on it.")
+    text = f"Playhead is at beat {actual}"
+    if abs(actual - requested) > 1e-6:
+        text += f". Warning: requested beat {requested}, Live reports {actual}"
+    return text
+
+
 @mcp.tool()
 def set_arrangement_time(ctx: Context, time: float) -> str:
     """
@@ -1081,7 +1154,7 @@ def set_arrangement_time(ctx: Context, time: float) -> str:
     try:
         ableton = get_ableton_connection()
         result = ableton.send_command("set_current_song_time", {"time": time})
-        return f"Playhead moved to beat {result.get('current_song_time', time)}"
+        return _format_playhead_result(result, time)
     except Exception as e:
         logger.error(f"Error setting arrangement time: {str(e)}")
         return f"Error setting arrangement time: {str(e)}"
