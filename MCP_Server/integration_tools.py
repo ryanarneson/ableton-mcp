@@ -44,7 +44,8 @@ DESCRIPTIONS = {
     "get_tracks_overview": "Compact bounded track summary preserving group-track arm safety. Counts indicate truncation.",
     "check_arrangement_sync": "Read-only bounded beat-grid/gap/overlap check across Arrangement clips. Yields between tracks; in_sync is null if inspection is incomplete. Never moves notes or clips.",
     "search_browser": "Bounded yielding browser search. Returns the truncation reason and unavailable categories; does not load anything. A large library can hit the time limit before finding a match: narrow with category, or browse with get_browser_items_at_path.",
-    "get_notes": "Read bounded notes and stable note IDs from an explicitly addressed MIDI clip. Returns the clip's target_id for guarded edits. Requires extended host API.",
+    "get_notes": "Read bounded notes and stable note IDs from an explicitly addressed MIDI clip. Returns the clip's target_id for guarded edits. Give from_time/time_span (beats) or from_pitch/pitch_span to read only the notes that start in that range, which is much smaller on a long clip. Requires extended host API.",
+    "get_changes": "What changed in the Live set since you last looked, so you need not re-read everything. Call once without since to get a cursor; later calls with since=<cursor> return the events after it (tempo, playback, tracks added or removed, track name/mute/solo/arm/volume/pan/devices, clips added, removed, renamed or edited) and a new cursor. Events carry indices as they were at the time, and near_command=true when they happened during a write made through these tools or within half a second after it (a hint that the change was yours, not the user's). Repeated moves of one control are merged into its latest value. dropped=true means older events were lost and a full re-read is needed. Reading does not consume events.",
     "modify_notes": "Modify notes in place by note_id, preserving extended metadata. All edits preflight before any is applied; stale IDs and unsupported hosts fail closed. Never replaces clips or envelopes.",
     "get_device_chain": "Read bounded nested devices/parameters/rack chains and identities. Paths alternate device/chain indices; use the returned IDs for writes.",
     "set_device_parameter_value": "Guarded parameter write. Give exactly one of value or display_value. Discovery/conversion never changes parameters; ambiguous display mappings fail.",
@@ -64,8 +65,29 @@ DESCRIPTIONS = {
     "move_device": "Reorder a device within its own chain (track, return, master or one rack chain). destination_index is the index the device should end up at. Returns where Live actually put it (Live keeps MIDI effects before the instrument and audio effects after) and the chain's new order; paths of the other devices change, IDs do not.",
     "set_track_color": "Set a track's colour. Give exactly one of color ('#RRGGBB') or color_index (0..69, Live's palette). Live snaps RGB to its nearest palette colour; the result reports the colour kept.",
     "capture_midi": "Capture MIDI: turn what was just played on armed or input-monitored MIDI tracks into a clip, as Live's Capture MIDI button does. Fails when Live has nothing to capture. Returns the new clips; in an empty set Live also sets the tempo.",
+    "batch": (
+        "Run up to 32 commands in one call. operations is a list of {command, params}; command is a tool name "
+        "and params are that tool's arguments. Every item is checked first (known command, shape, safety policy, "
+        "references) and nothing runs if any check fails. Items then run in order: the first failure stops the "
+        "batch, earlier items stay applied, later ones are skipped, and each item reports ok, error or skipped "
+        "with its own result. A parameter can take a value from an earlier item's result: write "
+        "{\"from\": 0, \"field\": \"target_id\"} (dotted paths such as tracks.2.target_id work). All writes of one "
+        "batch are a single undo step in Live. Results are the raw command results, not the formatted text some "
+        "tools return. Not available in a batch: batch, undo, redo, search_browser, check_arrangement_sync, "
+        "load_drum_kit, and the audio recording and analysis tools."),
     "set_track_mixer": "Guarded mixer edit. Give volume (parameter units) or volume_db, not both. Every field is preflighted; failures report rollback status.",
 }
+
+
+# Tools whose name differs from the Remote Script command they send.
+BATCH_COMMAND_FOR_TOOL = {
+    "set_arrangement_time": "set_current_song_time",
+    "duplicate_to_arrangement": "duplicate_session_clip_to_arrangement",
+    "get_remote_script_info": "get_script_info",
+}
+# Tools that are several commands, or that never talk to Live.
+NOT_ONE_LIVE_COMMAND = frozenset((
+    "load_drum_kit", "record_audio", "analyze_audio", "analyze_audio_file", "preview_midi_transform"))
 
 
 def _forbid_unknown_arguments(mcp, name: str) -> None:
@@ -164,6 +186,30 @@ def register_tools(mcp, get_connection):
     ) -> str:
         return await send("capture_midi", destination=destination)
 
+    @tool
+    async def batch(
+        operations: Annotated[list[dict[str, Any]], Field(min_length=1, max_length=32, description=(
+            "The commands to run, in order. Each is {\"command\": <tool name>, \"params\": {<its arguments>}}."))],
+    ) -> str:
+        prepared = []
+        for index, item in enumerate(operations):
+            command = item.get("command") if isinstance(item, dict) else None
+            if command in NOT_ONE_LIVE_COMMAND:
+                raise ToolError(f"Item {index}: {command} is not a single Live command and cannot run in a batch; "
+                                "nothing was sent.")
+            if command == "create_audio_clip" and isinstance(item.get("params"), dict):
+                from .server import _check_path_for_live_machine
+                path = item["params"].get("path")
+                if isinstance(path, str):
+                    try:
+                        _check_path_for_live_machine(path)
+                    except ValueError as error:
+                        raise ToolError(f"Item {index}: {error}") from error
+            if command in BATCH_COMMAND_FOR_TOOL:
+                item = dict(item, command=BATCH_COMMAND_FOR_TOOL[command])
+            prepared.append(item)
+        return await send("batch", operations=prepared)
+
     # ── overviews and search ─────────────────────────────────────────────────
     @tool
     async def get_tracks_overview(
@@ -201,8 +247,20 @@ def register_tools(mcp, get_connection):
         track_index: RegularTrackIndex,
         location: Annotated[ClipLocation, Field(description="Session slot or Arrangement clip.")],
         clip_index: Annotated[int, Field(description="Slot index (session) or index into the track's arrangement clips.")],
+        from_time: Annotated[Optional[float], Field(description="Only notes starting at or after this beat (default: the clip's start).")] = None,
+        time_span: Annotated[Optional[float], Field(description="Length of the time range in beats, > 0 (default: to the end).")] = None,
+        from_pitch: Annotated[Optional[int], Field(description="Lowest MIDI pitch to include, 0..127 (default 0).")] = None,
+        pitch_span: Annotated[Optional[int], Field(description="How many pitches upward from from_pitch (default: up to 127).")] = None,
     ) -> str:
-        return await send("get_notes", track_index=track_index, location=location, clip_index=clip_index)
+        return await send("get_notes", track_index=track_index, location=location, clip_index=clip_index,
+                          from_time=from_time, time_span=time_span, from_pitch=from_pitch, pitch_span=pitch_span)
+
+    @tool
+    async def get_changes(
+        since: Annotated[Optional[int], Field(description="The cursor from your previous get_changes call. Omit on the first call.")] = None,
+        limit: Annotated[Optional[int], Field(description="Most events to return, 1..500 (default 200); more=true means call again.")] = None,
+    ) -> str:
+        return await send("get_changes", since=since, limit=limit)
 
     @tool
     async def modify_notes(

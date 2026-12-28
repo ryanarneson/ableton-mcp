@@ -15,6 +15,7 @@ class FakeLive:
         self.version, self.drop_notes, self.allow_delete = version, drop_notes, allow_delete
         self.kept_color = kept_color
         self.notes, self.sent = [], []
+        self.batch_fails = self.silent = self.ignores_scope = False
 
     def __call__(self, command, params=None):
         params = params or {}
@@ -40,6 +41,24 @@ class FakeLive:
             return {}
         if command == "get_clip_notes":
             return {"notes": self.notes}
+        if command == "batch":
+            if self.batch_fails:
+                return {"ok": False, "completed": 0, "failed_index": 0, "results": []}
+            return {"ok": True, "completed": len(params["operations"]), "failed_index": None,
+                    "results": [{"status": "ok", "result": self(item["command"], item["params"])}
+                                for item in params["operations"]]}
+        if command == "get_changes":
+            if "since" not in params:
+                return {"baseline": True, "events": [], "cursor": 7, "dropped": False}
+            events = [] if self.silent else [{"type": "tracks_changed", "near_command": True}]
+            return {"baseline": False, "events": events, "cursor": 9, "dropped": False}
+        if command == "get_session_snapshot":
+            result = {"schema": "x", "scenes": [], "tracks": [], "session": {}}
+            return {key: value for key, value in result.items()
+                    if key == "schema" or key in params.get("sections", result) or self.ignores_scope}
+        if command == "get_notes":
+            start, span = params["from_time"], params["time_span"]
+            return {"notes": [n for n in self.notes if self.ignores_scope or start <= n["start_time"] < start + span]}
         if command == "set_track_color":
             kept = params["color_index"] if self.kept_color is None else self.kept_color
             return {"color_index": kept, "color": "#ff0000"}
@@ -57,7 +76,42 @@ def _run(live, write):
 def test_read_only_run_sends_no_writes():
     live = FakeLive()
     assert _run(live, write=False).failures == 0
-    assert all(command.startswith("get_") for command, _ in live.sent)
+    for command, params in live.sent:
+        commands = [item["command"] for item in params["operations"]] if command == "batch" else [command]
+        assert all(name.startswith("get_") for name in commands)
+
+
+def test_a_failing_batch_fails_the_run():
+    live = FakeLive()
+    live.batch_fails = True
+    assert _run(live, write=False).failures == 1
+
+
+def test_a_snapshot_that_ignores_its_scope_fails_the_run():
+    live = FakeLive()
+    live.ignores_scope = True
+    assert _run(live, write=False).failures == 1
+
+
+def test_a_ranged_note_read_that_returns_every_note_fails_the_run():
+    live = FakeLive()
+    _run(live, write=False)
+    live.ignores_scope = True
+    smoke = smoke_live.Smoke(live)
+    smoke.write_checks()
+    assert smoke.failures == 1
+
+
+def test_writes_that_leave_no_trace_in_the_change_feed_fail_the_run():
+    live = FakeLive()
+    live.silent = True
+    assert _run(live, write=True).failures == 1
+
+
+def test_the_change_feed_is_read_from_the_cursor_taken_before_the_writes():
+    live = FakeLive()
+    assert _run(live, write=True).failures == 0
+    assert ("get_changes", {"since": 7}) in live.sent
 
 
 def test_version_mismatch_fails():
