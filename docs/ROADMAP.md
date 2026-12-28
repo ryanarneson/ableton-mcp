@@ -49,16 +49,51 @@ Baseline: fork of ahujasid/ableton-mcp at v1.5.0 (Remote Script 1.9.0). Target: 
 - Bulk locators, plus a fix for the locator-lands-at-old-playhead race.
 - Needs a spike first on Live 12 Suite to confirm which of these the API allows.
 
-## Phase 5 — Clips, automation, devices
-- Writable clip properties: loop points, start/end markers, warp on/off and mode, gain, pitch.
-- Clip and arrangement automation envelopes.
-- Load a device into a single Drum Rack pad; sidechain routing; macro variations.
-- Third-party plugin parameters: document what Live exposes and fail clearly on the rest.
+## Phase 5 — Automation, racks, devices, clips (script 1.13.0)
+Re-scoped on 2026-12-28 against the production guides this fork is for (two album build guides and three mixing and mastering cheat sheets). Built and checked on Live 12.4.1.
+- Done: `write_automation` and `get_automation`. Session clip envelopes directly; Arrangement automation through a carrier clip, because Live exposes no timeline automation and Arrangement clips refuse envelopes. Times in beats or clock strings, values in parameter units or as displayed, curves (hold, sqrt, squared, log) approximated by points.
+- Done: sidechain routing (`get_device_routing`, `set_device_routing`).
+- Done: rack building (`edit_rack`: chains, macros, variations, chain selector) and `edit_device` (insert a native device by name on a track or in a chain, duplicate, rename).
+- Done: device settings that are not parameters (`get_device_properties`, `set_device_property`): Roar routing mode, Shifter and Spectral Resonator modes, EQ Eight mode, Hybrid Reverb impulse response, and whatever else a device class exposes.
+- Done: Simpler sample replacement (`edit_simpler sample_path`).
+- Done: clip properties (`get_clip_properties`, `set_clip_properties`), audio files placed on the timeline (`edit_arrangement_clip create_audio`), track monitoring (`set_track_routing monitoring`).
+- Done: `find_plugins`, the preflight for third-party plugins.
+- Found, and moved to Phase 5c: return and master tracks cannot be automated (no clips to carry it); timeline automation cannot be listed or removed, only sampled and written over; macros cannot be mapped to parameters and variations cannot be named; a variation recall changes only mapped macros; curve handles sent through the API are ignored.
+- Spiked, not built: groups from a seed group. On Live 12.4.1 a track created at an index inside a group joins the group; one created at the index just after its last track does not; duplicating a group track copies it with its tracks; deleting a group track deletes its tracks; the last track of a group cannot be deleted. There is still no call to make a group from nothing or to move a track.
+- Not done: Wavetable, Drift and Meld settings were not tried live, though `get_device_properties` will list whatever they expose; a written list of what each third-party plugin exposes.
+- Dropped: loading a device into a single Drum Rack pad (the guides use no Drum Racks).
 
-## Phase 6 — Hearing and export
+## Phase 5b — Session builder
+- A spec file describing a session (tracks, buses, returns, devices, parameters, sends, colours), applied in batches and then verified against Live, with a report of differences.
+- A state-table applier that turns per-track tables of levels and parameter values into automation.
+- An audit: compare an open set against its spec without changing it.
+
+## Phase 5c — Beyond the scripting API
+For what the API cannot do. Each route needs a spike before it is promised.
+- Groups: the seed-group route works (see the Phase 5 spike). Build it into the session builder: the template carries one seed group holding one track; each group needed is a duplicate of it; tracks are added by creating them at the index of the group's last track, which stays last. A set with no group at all still needs a keystroke or a patched set file.
+- Automation the API cannot reach: return and master tracks; removing or listing timeline automation. By set-file patching, or for returns by automating a macro on a regular track that a Max device forwards.
+- Preset writer: generate rack presets (.adg) with macro mappings, and modulators already mapped to targets inside the same rack; load them through the browser. Unofficial format, tied to the Live version.
+- Our own Max for Live modulator (LFO and envelope follower) whose target is set by the MCP, for mappings across tracks.
+- Set-file patching for the master template only: Follow Actions, pre/post sends, real clip fades.
+- Menu and key driving on the Live machine, kept to a short list and added last: save, Save As, freeze, flatten, export. Separate code for Windows and Mac.
+- Sample into Granulator III and impulse response into Convolution Reverb Pro: by generated device preset if that works; Hybrid Reverb and Simpler are the supported route.
+- Third-party plugin internals: write the plugin's own preset file where the format is open (Vital's is JSON) for one-click loading.
+- Equivalents instead of the real thing: fades and crossfades as volume automation; a reversed clip as a reversed file.
+- Hard stops: project sample rate and buffer size (Live preferences); plugins that expose neither parameters nor a writable preset format; installing or licensing plugins.
+
+## Phase 6 — Hearing, measuring, export
 - Listening loop that works on both Mac and PC with no manual routing each time. Today's capture is macOS-only, so prefer a Max for Live tap device (included in Suite, same on both) or resample-track capture.
-- Export via real-time resample capture (Live has no export API).
+- Whole-file measurement with no length limit: integrated and short-term LUFS, true peak, loudness range, correlation.
+- Bounce via real-time resample capture (Live has no export API). For a final export the user presses Export; the MCP sets the range and then checks the file (rate, bit depth, headroom, tails, loudness, name).
+- Reference-track comparison at matched loudness; gain staging to a measured target.
 - Audio-to-MIDI conversion.
+
+## Phase 7 — Offline audio preparation
+No Live needed; plain file tools.
+- Extreme time-stretch in the PaulXStretch style, pitch-down, normalise, reverse.
+- Impulse response preparation: trim, fade the tail, normalise, save.
+- Zeroing samples for true silence; the two-sample file for a granular source.
+- File naming checks and the licence log the guides ask for.
 
 ## Not planned
 - Live 10 / Python 2.7 support.
@@ -69,3 +104,4 @@ Baseline: fork of ahujasid/ableton-mcp at v1.5.0 (Remote Script 1.9.0). Target: 
 - Live 12 Suite; personal use only; telemetry and dataset recording removed first.
 - Both layouts supported: Claude and Live on the same machine, and Claude on one machine driving Live on the other.
 - Phase order stands for now (correctness before features); revisit after Phase 2.
+- 2026-12-28: the end goal is to carry out most of the setup in the user's production guides (album build guides and mixing and mastering cheat sheets). Phases 5 to 7 were re-scoped and 5b and 5c added from a gap review against those documents.

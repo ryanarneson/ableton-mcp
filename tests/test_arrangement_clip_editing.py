@@ -6,6 +6,7 @@ read-only, an unlooped clip's length follows its loop points, a clip is moved
 by copying it and deleting the original, and placing a clip over another one
 overwrites what is underneath (which these commands must never do)."""
 import json
+import os
 
 import pytest
 from mcp.server.fastmcp.exceptions import ToolError
@@ -77,6 +78,13 @@ class ArrangementTrack(Track):
         if start < 0:
             raise RuntimeError("Start time out of range")
         return self._place(Clip(start, length, looping=True))
+
+    def create_audio_clip(self, path, start):
+        if self.has_midi_input:
+            raise RuntimeError("Audio clips need an audio track")
+        return self._place(AudioClip(start, self.file_beats.get(path, 4.0), os.path.basename(path)))
+
+    file_beats = {}
 
     def duplicate_clip_to_arrangement(self, clip, start):
         if self.song is not None:
@@ -510,3 +518,56 @@ def test_listing_arrangement_clips_gives_what_an_edit_needs(arrangement):
     assert listed["target_id"] == inst._identity_for(track)
     first = listed["clips"][0]
     assert (first["clip_index"], first["target_id"], first["looping"]) == (0, inst._identity_for(named(track, "A")), False)
+
+
+# ── create_audio ─────────────────────────────────────────────────────────────
+
+FILE = os.path.abspath(__file__)        # any absolute path that exists
+
+
+@pytest.fixture
+def texture(arrangement):
+    """An audio track with one clip at 8..12."""
+    inst, _ = arrangement
+    track = ArrangementTrack("Texture", [AudioClip(8.0, 4.0, "Bed")])
+    track.has_midi_input, track.song = False, inst._song
+    inst._song.tracks.append(track)
+    yield inst, track
+    assert track.overwrites == 0, "a clip was placed on top of another clip"
+
+
+def test_create_audio_places_the_file_at_the_beat(texture):
+    inst, track = texture
+    result = edit(inst, track, "create_audio", file_path=FILE, start_time=16.0, name="Rain")
+    assert layout(track) == [("Bed", 8.0, 12.0), ("Rain", 16.0, 20.0)]
+    assert (result["start_time"], result["end_time"], result["is_midi_clip"]) == (16.0, 20.0, False)
+    assert inst._song.current_song_time == 60.0
+
+
+def test_create_audio_refuses_a_file_too_long_for_the_gap(texture):
+    inst, track = texture
+    track.file_beats = {FILE: 16.0}
+    with pytest.raises(RuntimeError, match="would_overwrite"):
+        edit(inst, track, "create_audio", file_path=FILE, start_time=0.0)
+    assert layout(track) == [("Bed", 8.0, 12.0)]      # the trial copy is gone too
+
+
+@pytest.mark.parametrize("path, message", [("rain.wav", "absolute"), (FILE + ".missing", "No such file")])
+def test_create_audio_checks_the_file_first(texture, path, message):
+    inst, track = texture
+    with pytest.raises(RuntimeError, match=message):
+        edit(inst, track, "create_audio", file_path=path, start_time=16.0)
+    assert layout(track) == [("Bed", 8.0, 12.0)]
+
+
+def test_create_audio_needs_an_audio_track(arrangement):
+    inst, track = arrangement
+    with pytest.raises(RuntimeError, match="audio track"):
+        edit(inst, track, "create_audio", file_path=FILE, start_time=40.0)
+
+
+def test_create_audio_counts_as_structure(texture, policy):
+    inst, track = texture
+    policy({"allow": {"structure": False}})
+    with pytest.raises(RuntimeError, match="safety_refused"):
+        edit(inst, track, "create_audio", file_path=FILE, start_time=16.0)

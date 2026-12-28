@@ -190,6 +190,28 @@ class Smoke:
                 raise RuntimeError(f"created at beats 8-12 and moved to 16, Live has {spans}")
             return "created at beat 8, moved to 16"
 
+        def automation():
+            address = {"track_index": created["track_index"], "target_id": created["target_id"]}
+            self.send("write_automation", dict(
+                address, location="session", clip_index=0, mixer_parameter="panning",
+                points=[{"time": 0.0, "value": -1.0}, {"time": 2.0, "value": 1.0}]))
+            points = self.send("get_automation", {
+                "track_index": created["track_index"], "location": "session", "clip_index": 0,
+                "mixer_parameter": "panning", "times": [1.0]})["points"]
+            if abs(points[0]["value"]) > 0.01:
+                raise RuntimeError(f"a pan ramp from left to right should be centred halfway, Live has {points[0]['value']}")
+            return "pan ramp written to the scratch clip, centred halfway"
+
+        def device():
+            address = {"track_index": created["track_index"], "target_id": created["target_id"]}
+            made = self.send("edit_device", dict(address, action="insert", device_name="Utility"))
+            named = self.send("edit_device", dict(
+                address, action="rename", name="MCP smoke", device_path=made["device_path"], device_id=made["target_id"]))
+            if named.get("name") != "MCP smoke":
+                raise RuntimeError(f"renamed the new Utility to 'MCP smoke', Live has {named.get('name')!r}")
+            self.send("get_device_properties", {"track_index": created["track_index"], "device_path": made["device_path"]})
+            return "Utility inserted and renamed"
+
         def colour():
             wanted = 13
             record = self.send("set_track_color", {
@@ -216,6 +238,8 @@ class Smoke:
         self.check("write notes and read them back", notes_round_trip)
         self.check("read only the notes in beats 1-2", ranged_notes)
         self.check("create and move an arrangement clip", arrangement_clip)
+        self.check("write clip automation and read it back", automation)
+        self.check("insert and rename a device", device)
         self.check("set the scratch track's colour", colour)
         if getattr(self, "cursor", None) is not None:
             self.check("change feed saw the writes", changes)

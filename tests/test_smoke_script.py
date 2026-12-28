@@ -16,6 +16,7 @@ class FakeLive:
         self.kept_color = kept_color
         self.notes, self.sent = [], []
         self.batch_fails = self.silent = self.ignores_scope = self.clips_stay_put = False
+        self.flat_automation = self.keeps_old_name = False
         self.arrangement = None
 
     def __call__(self, command, params=None):
@@ -74,6 +75,18 @@ class FakeLive:
         if command == "set_track_color":
             kept = params["color_index"] if self.kept_color is None else self.kept_color
             return {"color_index": kept, "color": "#ff0000"}
+        if command == "write_automation":
+            self.ramp = [(point["time"], point["value"]) for point in params["points"]]
+            return {"points_written": len(self.ramp)}
+        if command == "get_automation":
+            (t0, v0), (t1, v1) = self.ramp
+            return {"points": [{"time": t, "value": v0 if self.flat_automation else v0 + (v1 - v0) * (t - t0) / (t1 - t0)}
+                               for t in params["times"]]}
+        if command == "edit_device":
+            name = params.get("device_name") if params["action"] == "insert" or self.keeps_old_name else params["name"]
+            return {"device_path": [0], "target_id": "d1", "name": name}
+        if command == "get_device_properties":
+            return {"properties": []}
         raise AssertionError(command)
 
 
@@ -186,3 +199,23 @@ def test_target_option_chooses_the_live_to_check(monkeypatch):
     monkeypatch.setattr(smoke_live, "load_target", lambda: type("T", (), {"host": "h", "port": 1, "name": "pc"})())
     assert smoke_live.main(["--target", "pc"]) == 1
     assert seen["target"] == "pc"
+
+
+def test_automation_that_does_not_read_back_fails_the_run():
+    live = FakeLive()
+    live.flat_automation = True
+    assert _run(live, write=True).failures == 1
+
+
+def test_a_device_that_was_not_renamed_fails_the_run():
+    live = FakeLive()
+    live.keeps_old_name = True
+    assert _run(live, write=True).failures == 1
+
+
+def test_write_run_automates_and_builds_on_the_scratch_track_only():
+    live = FakeLive()
+    _run(live, write=True)
+    touched = [(command, params) for command, params in live.sent if command in ("write_automation", "edit_device")]
+    assert len(touched) == 3
+    assert all((params["track_index"], params["target_id"]) == (2, "t9") for _, params in touched)

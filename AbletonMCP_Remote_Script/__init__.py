@@ -49,7 +49,7 @@ EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.12.0"
+SCRIPT_VERSION = "1.13.0"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -107,6 +107,7 @@ WRITE_IDENTITY_COMMANDS = {
     "set_arrangement_clip_name": "arrangement",
 }
 
+MONITORING_STATES = ("in", "auto", "off")
 ROUTING_FIELDS = (("input_type", "input_routing_type"), ("input_channel", "input_routing_channel"),
                   ("output_type", "output_routing_type"), ("output_channel", "output_routing_channel"))
 
@@ -149,8 +150,20 @@ INTEGRATION_COMMANDS = {
     "get_changes": ("_cmd_get_changes", False),
     "edit_arrangement_clip": ("_cmd_edit_arrangement_clip", True),
     "reload_script": ("_cmd_reload_script", False),
+
+    "edit_device": ("_cmd_edit_device", True),
+    "edit_rack": ("_cmd_edit_rack", True),
+    "get_device_properties": ("_cmd_get_device_properties", False),
+    "set_device_property": ("_cmd_set_device_property", True),
+    "get_device_routing": ("_cmd_get_device_routing", False),
+    "set_device_routing": ("_cmd_set_device_routing", True),
+    "get_clip_properties": ("_cmd_get_clip_properties", False),
+    "set_clip_properties": ("_cmd_set_clip_properties", True),
+    "find_plugins": ("_cmd_find_plugins", False),
+    "write_automation": ("_cmd_write_automation", True),
+    "get_automation": ("_cmd_get_automation", False),
 }
-ARRANGEMENT_CLIP_ACTIONS = ("create", "add_notes", "move", "trim", "split", "delete")
+ARRANGEMENT_CLIP_ACTIONS = ("create", "create_audio", "add_notes", "move", "trim", "split", "delete")
 ARRANGEMENT_EPSILON = 1e-6
 MIN_ARRANGEMENT_CLIP_LENGTH = 1.0 / 128
 CHANGE_ECHO_WINDOW = 0.5
@@ -164,6 +177,21 @@ TRACK_TYPES = ("track", "return", "master")
 DEVICE_SELECTOR_FIELDS = frozenset(("track_index", "track_type", "target_id", "expected_track_name",
                                     "device_path", "device_index", "device_id", "expected_class"))
 CAPTURE_DESTINATIONS = {"auto": 0, "session": 1, "arrangement": 2}
+EDIT_DEVICE_ACTIONS = ("insert", "duplicate", "rename")
+CLIP_AUDIO_ONLY_FIELDS = ("warping", "warp_mode", "gain", "pitch_coarse", "pitch_fine")
+CLIP_SESSION_ONLY_FIELDS = ("looping", "loop_start", "loop_end", "start_marker", "end_marker")
+CLIP_PROPERTY_FIELDS = ("name", "color_index", "muted") + CLIP_SESSION_ONLY_FIELDS + CLIP_AUDIO_ONLY_FIELDS
+CLIP_SELECTOR_FIELDS = frozenset(("track_index", "track_type", "target_id", "expected_track_name", "location",
+                                  "clip_index", "clip_id"))
+EDIT_RACK_ACTIONS = ("insert_chain", "add_macro", "remove_macro", "store_variation", "recall_variation",
+                     "delete_variation", "set_chain_selector")
+# What every device has; anything else that holds a plain value is a setting
+# of that device class (Roar's routing mode, Hybrid Reverb's impulse response).
+DEVICE_GENERIC_ATTRIBUTES = frozenset((
+    "name", "class_name", "class_display_name", "parameters", "type", "view", "canonical_parent", "is_active",
+    "can_have_chains", "can_have_drum_pads", "chains", "return_chains", "drum_pads", "visible_drum_pads",
+    "has_drum_pads", "can_show_chains", "is_showing_chains", "latency_in_ms", "latency_in_samples",
+    "can_compare_ab", "is_using_compare_preset_b"))
 SCRIPT_CAPABILITIES += sorted(INTEGRATION_COMMANDS)
 
 # Queue bounds limit the work accepted and executed during one Live callback.
@@ -229,6 +257,57 @@ def values_equal(left, right):
         a, b = finite_number(left, "readback"), finite_number(right, "expected")
         return abs(a - b) <= max(1e-6, 1e-5 * max(abs(a), abs(b)))
     return same_live_object(left, right)
+
+
+AUTOMATION_CURVES = ("linear", "hold", "sqrt", "squared", "log")
+AUTOMATION_MAX_POINTS = 512
+AUTOMATION_MAX_EVENTS = 4096
+AUTOMATION_STATES = ("none", "playing", "overridden")
+AUTOMATION_FIELDS = frozenset((
+    "track_index", "track_type", "target_id", "expected_track_name", "location", "clip_index", "clip_id",
+    "mixer_parameter", "send_index", "device_path", "device_index", "device_id", "expected_class",
+    "parameter_index", "parameter_id"))
+
+
+def _curve_shape(curve, x):
+    if curve == "sqrt":
+        return math.sqrt(x)
+    if curve == "squared":
+        return x * x
+    if curve == "log":
+        return math.log10(1.0 + 9.0 * x)
+    return x
+
+
+def expand_automation_points(points, curve_points=16):
+    """Turn checked (time, value, curve) points into the (time, value) events to write.
+
+    Live draws a straight line between two events and ignores curve handles
+    sent through its API (seen on 12.4.1), so a curved segment becomes
+    curve_points straight pieces and a held one becomes a second event at the
+    next point's time.
+    """
+    events = []
+    for position, (time_, value, curve) in enumerate(points):
+        events.append((time_, value))
+        if position + 1 == len(points):
+            break
+        next_time, next_value = points[position + 1][:2]
+        if next_time <= time_ or curve == "linear":
+            continue
+        if curve == "hold":
+            events.append((next_time, value))
+        elif value != next_value:
+            for piece in range(1, curve_points):
+                x = piece / float(curve_points)
+                events.append((time_ + (next_time - time_) * x, value + (next_value - value) * _curve_shape(curve, x)))
+    events = [event for position, event in enumerate(events) if position == 0 or event != events[position - 1]]
+    if len(events) > AUTOMATION_MAX_EVENTS:
+        raise ValueError("Too many automation events; use fewer points or fewer curve_points")
+    for position in range(2, len(events)):
+        if events[position][0] == events[position - 2][0]:
+            raise ValueError("At most two points can share a time (the value before a jump and the value after it)")
+    return events
 
 
 def preflight_changes(changes):
@@ -439,6 +518,12 @@ class ConnectionGate(object):
             "auth_required",
             "Authentication required: this Live accepts remote clients only with the shared secret "
             "(set it for this target in targets.json on the client machine)")
+
+
+class _EnvelopeEventStandIn(object):
+    """Used only where the Live module is absent (tests)."""
+    def __init__(self, time_, value):
+        self.time, self.value = time_, value
 
 
 _WAIT_FOR_TICK = object()
@@ -1612,6 +1697,68 @@ class AbletonMCP(ControlSurface):
         return DeferredOperation(step, max_ticks=100)
 
 
+    def _cmd_find_plugins(self, params):
+        if set(params) - {"names"}: raise ValueError("Unknown find_plugins field")
+        names = params.get("names")
+        if (not isinstance(names, list) or not 1 <= len(names) <= 64
+                or any(not isinstance(name, str) or not name.strip() or len(name) > 128 for name in names)):
+            raise ValueError("names must be a list of 1 to 64 plugin names")
+        def key(text):
+            text = re.sub(r"\.(vst3|vst|dll|component|clap|aupreset)$", "", text.strip().lower())
+            return re.sub(r"[\s_\-]+", "", text)
+        wanted = [key(name) for name in names]
+        matches = [[] for _ in names]
+        similar = [[] for _ in names]
+        try:
+            root = self.application().browser.plugins
+        except (AttributeError, RuntimeError):
+            raise ValueError("The plugin browser is unavailable on this host")
+        def children(source, parent_path):
+            for child in source:
+                yield child, parent_path + "/" + str(child.name)[:256]
+        stack = [children(getattr(root, "children", ()), "plugins")]
+        state = {"visited": 0}
+        deadline = _command_clock() + 8.0
+        def result(reason=None):
+            absent = [name for name, found in zip(names, matches) if not found]
+            out = {"plugins": [dict({"name": name, "found": bool(found), "matches": found},
+                                    **({} if found else {"similar": near}))
+                               for name, found, near in zip(names, matches, similar)],
+                   "complete": reason is None, "reason": reason, "visited": state["visited"],
+                   # Not finding a name proves it is absent only if the whole list was read.
+                   "missing": absent if reason is None else []}
+            if reason is not None:
+                out["not_found_so_far"] = absent
+            return out
+        def step():
+            tick_deadline = _command_clock() + .005
+            for _ in range(64):
+                if _command_clock() >= deadline: return result("time_limit")
+                if _command_clock() >= tick_deadline: return _WAIT_FOR_TICK
+                if state["visited"] >= 5000: return result("node_limit")
+                if not stack: return result()
+                try: item, path = next(stack[-1])
+                except StopIteration:
+                    stack.pop(); continue
+                state["visited"] += 1
+                try:
+                    if getattr(item, "is_loadable", False):
+                        found = key(str(item.name))
+                        for position, name in enumerate(wanted):
+                            if name == found and len(matches[position]) < 8:
+                                matches[position].append({"name": str(item.name)[:256], "path": path[:1024],
+                                                          "uri": str(getattr(item, "uri", ""))[:2048]})
+                            elif (min(len(name), len(found)) >= 3 and (name in found or found in name)
+                                    and len(similar[position]) < 5 and str(item.name)[:256] not in similar[position]):
+                                # A hint only: the caller decides whether it is the same plugin.
+                                similar[position].append(str(item.name)[:256])
+                    elif len(stack) < 8:
+                        stack.append(children(getattr(item, "children", ()), path))
+                except (AttributeError, RuntimeError):
+                    pass
+            return _WAIT_FOR_TICK
+        return DeferredOperation(step, max_ticks=2000)
+
     def _addressed_clip(self, params, writing=False):
         track, kind, index = self._resolve_track(params, writing)
         if kind != "track": raise ValueError("Clips require a regular track")
@@ -1886,13 +2033,20 @@ class AbletonMCP(ControlSurface):
             except (AttributeError, RuntimeError): out[key] = None
         sample = getattr(dev, "sample", None)
         out["sample"] = None if sample is None else {"length": int(sample.length), "sample_rate": int(sample.sample_rate)}
+        if sample is not None:
+            try: out["sample"]["file_path"] = str(sample.file_path)
+            except (AttributeError, RuntimeError): out["sample"]["file_path"] = None
         return out
 
     def _cmd_edit_simpler(self, params):
         _, dev, path = self._resolve_device(params, True)
         if getattr(dev, "class_name", "") != "OriginalSimpler": raise ValueError("Selected device is not Simpler")
         selector_keys = {"track_index", "track_type", "target_id", "device_path", "device_index", "device_id", "expected_class"}
-        if set(params) - selector_keys - {"voices", "retrigger", "playback_mode"}: raise ValueError("Unsupported Simpler edit; sample/warp editing is deferred")
+        selector_keys = selector_keys | {"expected_track_name"}
+        if set(params) - selector_keys - {"voices", "retrigger", "playback_mode", "sample_path"}: raise ValueError("Unsupported Simpler edit; warp editing is deferred")
+        sample_path = self._existing_file(params["sample_path"], "sample_path") if "sample_path" in params else None
+        if sample_path is not None and not callable(getattr(dev, "replace_sample", None)):
+            raise ValueError("Replacing a Simpler sample is unsupported on this host")
         changes = []
         for key, low, high in (("voices", 1, 32), ("playback_mode", 0, 2)):
             if key in params:
@@ -1903,8 +2057,14 @@ class AbletonMCP(ControlSurface):
         if "retrigger" in params:
             if type(params["retrigger"]) is not bool: raise ValueError("retrigger must be boolean")
             changes.append((dev, "retrigger", params["retrigger"]))
-        if not changes: raise ValueError("No Simpler change requested")
-        return self._transaction(changes, lambda: self._cmd_get_simpler(params))
+        if not changes and sample_path is None: raise ValueError("No Simpler change requested")
+        read = dict((key, value) for key, value in params.items() if key in selector_keys)
+        if sample_path is not None:
+            preflight_changes(changes)
+            dev.replace_sample(sample_path)
+            if not changes:
+                return DeferredOperation(lambda: self._cmd_get_simpler(read))
+        return self._transaction(changes, lambda: self._cmd_get_simpler(read))
 
 
     def _cmd_fire_scene(self, params):
@@ -2046,11 +2206,19 @@ class AbletonMCP(ControlSurface):
 
     def _safety_category(self, command, params):
         """The policy category when it depends on the parameters; else None."""
+        if command == "write_automation":
+            return "delete" if params.get("action") == "clear" else None
+        if command == "edit_device":
+            return "structure" if params.get("action") in ("insert", "duplicate") else "edit"
+        if command == "edit_rack":
+            action = params.get("action")
+            return ("delete" if action == "delete_variation" else
+                    "structure" if action in ("insert_chain", "add_macro", "store_variation") else "edit")
         action = params.get("action") if command in ("edit_structure", "edit_arrangement_clip") else None
         if not isinstance(action, str):
             return None
         if command == "edit_arrangement_clip":
-            return "delete" if action == "delete" else "structure" if action == "create" else "edit"
+            return "delete" if action == "delete" else "structure" if action in ("create", "create_audio") else "edit"
         return ("delete" if action.startswith("delete_") else
                 "structure" if action.startswith(("create_", "duplicate_")) else "edit")
 
@@ -2160,8 +2328,9 @@ class AbletonMCP(ControlSurface):
         if action not in ARRANGEMENT_CLIP_ACTIONS:
             raise ValueError("action must be one of: " + ", ".join(ARRANGEMENT_CLIP_ACTIONS))
         allowed = {"create": {"start_time", "length", "name", "notes"}, "add_notes": {"notes"},
+                   "create_audio": {"start_time", "file_path", "name"},
                    "move": {"start_time"}, "trim": {"start_time", "end_time"}, "split": {"time"}, "delete": set()}[action]
-        if action != "create":
+        if action not in ("create", "create_audio"):
             allowed = allowed | {"clip_index", "clip_id"}
         unknown = set(params) - allowed - {"action", "track_index", "target_id", "expected_track_name"}
         if unknown:
@@ -2173,6 +2342,29 @@ class AbletonMCP(ControlSurface):
         record = lambda clip, **extra: self._arrangement_record(track, track_index, clip, **extra)
         invalid = lambda message: CommandFailure("invalid_range", message)
         specs = normalize_note_specs(params["notes"]) if "notes" in params else None
+
+        if action == "create_audio":
+            start = finite_number(params.get("start_time"), "start_time", 0, 1e7)
+            path = self._existing_file(params.get("file_path"), "file_path")
+            name = params.get("name")
+            if name is not None and (not isinstance(name, str) or len(name) > 256):
+                raise ValueError("name must be a string of at most 256 characters")
+            if getattr(track, "has_midi_input", False) or not callable(getattr(track, "create_audio_clip", None)):
+                raise ValueError("Placing an audio file on the timeline needs an audio track")
+            # The file's length in beats is known only once Live has made the
+            # clip, so it is first made past the end of the track, where it
+            # covers nothing, and copied into place if there is room.
+            trial = self._create_owned(lambda: self._arrangement_clips(track),
+                                       lambda: track.create_audio_clip(path, self._arrangement_parking(track, start)),
+                                       track.delete_clip)
+            try:
+                self._arrangement_require_free(track, start, start + float(trial.length), ignore=(trial,))
+                clip = self._arrangement_copy(track, trial, start)
+            finally:
+                track.delete_clip(trial)
+            if name is not None:
+                clip.name = name
+            return record(clip)
 
         if action == "create":
             start = finite_number(params.get("start_time"), "start_time", 0, 1e7)
@@ -2582,6 +2774,10 @@ class AbletonMCP(ControlSurface):
             except (AttributeError, RuntimeError, ValueError) as error:
                 result[key] = None
                 result.setdefault("unavailable", {})[key] = str(error)
+        try:
+            result["monitoring"] = MONITORING_STATES[int(track.current_monitoring_state)]
+        except (AttributeError, RuntimeError, TypeError, ValueError, IndexError):
+            result["monitoring"] = None
         return result
 
     def _cmd_get_track_routing(self, params):
@@ -2597,11 +2793,20 @@ class AbletonMCP(ControlSurface):
 
     def _cmd_set_track_routing(self, params):
         fields = dict(ROUTING_FIELDS)
-        if set(params) - set(fields) - {"track_index", "track_type", "target_id", "expected_track_name"}:
+        if set(params) - set(fields) - {"track_index", "track_type", "target_id", "expected_track_name", "monitoring"}:
             raise ValueError("Unknown routing field")
         track, kind, index = self._resolve_track(params, True)
         changes = []
         restore = []
+        if "monitoring" in params:
+            if params["monitoring"] not in MONITORING_STATES:
+                raise ValueError("monitoring must be in, auto or off")
+            if not hasattr(track, "current_monitoring_state"):
+                raise ValueError("This track has no monitoring switch")
+            restore.append((track, "current_monitoring_state", int(track.current_monitoring_state)))
+            monitoring = [(track, "current_monitoring_state", MONITORING_STATES.index(params["monitoring"]))]
+        else:
+            monitoring = []
         for direction in ("input", "output"):
             type_key, channel_key = direction + "_type", direction + "_channel"
             if type_key not in params and channel_key not in params:
@@ -2621,6 +2826,7 @@ class AbletonMCP(ControlSurface):
                 options = list(getattr(track, "available_" + channel_attr + "s"))
                 if len(options) > 256: raise ValueError("Too many routing choices")
                 changes.append((track, channel_attr, self._routing_choice(params[channel_key], options)))
+        changes.extend(monitoring)
         if not changes:
             raise ValueError("No routing change requested")
         return self._transaction(changes, lambda: self._routing_record(track, kind, index), restore_changes=restore)
@@ -3925,6 +4131,658 @@ class AbletonMCP(ControlSurface):
             if events:
                 self._passive_floor = events[-1]["seq"]
         return {"events": events, "count": len(events)}
+
+    # ── Building device chains ───────────────────────────────────────────────
+
+    def _chain_holder(self, track, chain_path):
+        """The track, or the rack chain at chain_path (device, chain, device, chain ...)."""
+        if not isinstance(chain_path, list) or len(chain_path) % 2 or len(chain_path) > 8:
+            raise ValueError("chain_path must be an even-length list of device/chain indices, at most 8")
+        holder = track
+        for offset in range(0, len(chain_path), 2):
+            devices = holder.devices
+            device = devices[strict_index(chain_path[offset], "device_index", len(devices))]
+            if not getattr(device, "can_have_chains", False): raise ValueError("Device has no chains")
+            chains = device.chains
+            holder = chains[strict_index(chain_path[offset + 1], "chain_index", len(chains))]
+        return holder
+
+    def _new_device_report(self, holder, parent_path, before):
+        """Deferred: find the one device that was not in the holder before."""
+        def report():
+            fresh = [(i, d) for i, d in enumerate(holder.devices) if not any(same_live_object(d, old) for old in before)]
+            if not fresh:
+                return _WAIT_FOR_TICK
+            if len(fresh) != 1:
+                raise CommandFailure("ownership_unknown", "Cannot identify the new device; read the device chain before retrying")
+            position, device = fresh[0]
+            path = parent_path + [position]
+            return self._target_record(device, device_path=path, class_name=str(device.class_name),
+                                       devices=self._sibling_devices(holder, path))
+        return DeferredOperation(report, max_ticks=10)
+
+    def _cmd_edit_device(self, params):
+        action = params.get("action")
+        if action not in EDIT_DEVICE_ACTIONS:
+            raise ValueError("action must be one of " + ", ".join(EDIT_DEVICE_ACTIONS))
+        self._check_safety("edit_device", category=self._safety_category("edit_device", params))
+        if action == "insert":
+            if set(params) - {"action", "track_index", "track_type", "target_id", "expected_track_name", "chain_path", "device_name", "index"}:
+                raise ValueError("Unknown device edit field")
+            track, kind, _ = self._resolve_track(params, True)
+            chain_path = params.get("chain_path", [])
+            holder = self._chain_holder(track, chain_path)
+            name = params.get("device_name")
+            if not isinstance(name, str) or not 1 <= len(name) <= 128:
+                raise ValueError("device_name must be the name of one of Live's own devices, such as 'Utility'")
+            if not callable(getattr(holder, "insert_device", None)):
+                raise ValueError("Inserting a device by name is unsupported on this host; load it from the browser instead")
+            before = list(holder.devices)
+            index = -1 if "index" not in params else strict_index(params["index"], "index", len(before) + 1)
+            holder.insert_device(name, index)
+            return self._new_device_report(holder, list(chain_path), before)
+        if set(params) - DEVICE_SELECTOR_FIELDS - {"action", "name"}:
+            raise ValueError("Unknown device edit field")
+        track, device, path = self._resolve_device(params, True)
+        holder = self._device_holder(track, path)
+        if action == "duplicate":
+            if "name" in params: raise ValueError("duplicate takes no name")
+            before = list(holder.devices)
+            holder.duplicate_device(path[-1])
+            return self._new_device_report(holder, path[:-1], before)
+        name = params.get("name")
+        if not isinstance(name, str) or len(name) > 256:
+            raise ValueError("name must be a string of at most 256 characters")
+        return self._transaction([(device, "name", name)], lambda: self._target_record(
+            device, device_path=path, class_name=str(device.class_name)))
+
+    def _rack_summary(self, rack, path):
+        result = self._target_record(rack, device_path=path, class_name=str(rack.class_name))
+        result["chains"] = [self._target_record(chain, chain_index=i) for i, chain in enumerate(list(rack.chains)[:64])]
+        for key in ("visible_macro_count", "variation_count", "selected_variation_index"):
+            try: result[key] = int(getattr(rack, key))
+            except (AttributeError, RuntimeError, TypeError, ValueError): result[key] = None
+        try: result["chain_selector"] = float(rack.chain_selector.value)
+        except (AttributeError, RuntimeError, TypeError, ValueError): result["chain_selector"] = None
+        mapped = list(getattr(rack, "macros_mapped", ()))
+        parameters = rack.parameters
+        result["macros"] = [
+            {"parameter_index": i, "name": str(parameters[i].name), "value": float(parameters[i].value),
+             "mapped": bool(mapped[i - 1]) if i - 1 < len(mapped) else None}
+            for i in range(1, min(len(parameters), 1 + (result["visible_macro_count"] or 0)))]
+        return result
+
+    def _cmd_edit_rack(self, params):
+        action = params.get("action")
+        if action not in EDIT_RACK_ACTIONS:
+            raise ValueError("action must be one of " + ", ".join(EDIT_RACK_ACTIONS))
+        if set(params) - DEVICE_SELECTOR_FIELDS - {"action", "index", "name", "variation_index", "value"}:
+            raise ValueError("Unknown rack edit field")
+        self._check_safety("edit_rack", category=self._safety_category("edit_rack", params))
+        track, rack, path = self._resolve_device(params, True)
+        if not getattr(rack, "can_have_chains", False): raise ValueError("Selected device is not a rack")
+        summary = lambda: self._rack_summary(rack, path)
+        if action == "insert_chain":
+            name = params.get("name")
+            if name is not None and (not isinstance(name, str) or len(name) > 256):
+                raise ValueError("name must be a string of at most 256 characters")
+            before = list(rack.chains)
+            index = -1 if "index" not in params else strict_index(params["index"], "index", len(before) + 1)
+            rack.insert_chain(index)
+            fresh = [chain for chain in rack.chains if not any(same_live_object(chain, old) for old in before)]
+            if len(fresh) != 1:
+                raise CommandFailure("ownership_unknown", "Cannot identify the new chain; read the rack before retrying")
+            if name is not None:
+                fresh[0].name = name
+            return DeferredOperation(summary)
+        if action in ("add_macro", "remove_macro", "store_variation"):
+            getattr(rack, action)()
+            return DeferredOperation(summary)
+        if action == "set_chain_selector":
+            selector = rack.chain_selector
+            value = finite_number(params.get("value"), "value", selector.min, selector.max)
+            return self._transaction([(selector, "value", value)], summary)
+        # Seen on Live 12.4.1: recalling a variation changes only macros that are mapped to something.
+        wanted = strict_index(params.get("variation_index"), "variation_index", int(rack.variation_count))
+        rack.selected_variation_index = wanted
+        state = {"done": False}
+        def step():
+            if not state["done"]:
+                if int(rack.selected_variation_index) != wanted:
+                    return _WAIT_FOR_TICK
+                getattr(rack, "recall_selected_variation" if action == "recall_variation" else "delete_selected_variation")()
+                state["done"] = True
+                return _WAIT_FOR_TICK
+            return summary()
+        return DeferredOperation(step, max_ticks=10)
+
+    def _device_properties(self, device):
+        """Plain-valued settings of this device class that are not parameters."""
+        found = []
+        for name in sorted(dir(device)):
+            if (name.startswith("_") or "listener" in name or name in DEVICE_GENERIC_ATTRIBUTES
+                    or name.endswith("_list")):
+                continue
+            try:
+                value = getattr(device, name)
+            except Exception:
+                continue
+            if isinstance(value, bool): item = {"name": name, "value": value, "type": "boolean"}
+            elif isinstance(value, int): item = {"name": name, "value": int(value), "type": "integer"}
+            elif isinstance(value, float) and math.isfinite(value): item = {"name": name, "value": value, "type": "number"}
+            elif isinstance(value, str): item = {"name": name, "value": value[:256], "type": "string"}
+            else: continue
+            try:
+                options = getattr(device, (name[:-6] if name.endswith("_index") else name) + "_list", None)
+                if options is not None and item["type"] == "integer":
+                    item["options"] = [str(option)[:128] for option in list(options)[:256]]
+                    item["option"] = item["options"][item["value"]] if 0 <= item["value"] < len(item["options"]) else None
+            except Exception:
+                pass
+            found.append(item)
+            if len(found) >= 128:
+                break
+        return found
+
+    def _properties_record(self, device, path):
+        return self._target_record(device, device_path=path, class_name=str(device.class_name),
+                                   properties=self._device_properties(device))
+
+    def _cmd_get_device_properties(self, params):
+        if set(params) - DEVICE_SELECTOR_FIELDS: raise ValueError("Unknown device field")
+        _, device, path = self._resolve_device(params)
+        return self._properties_record(device, path)
+
+    def _cmd_set_device_property(self, params):
+        if set(params) - DEVICE_SELECTOR_FIELDS - {"property", "value", "option"}:
+            raise ValueError("Unknown device edit field")
+        _, device, path = self._resolve_device(params, True)
+        name = params.get("property")
+        known = dict((item["name"], item) for item in self._device_properties(device))
+        if not isinstance(name, str) or name not in known:
+            raise ValueError("'%s' is not a settable property of this device; read get_device_properties" % (name,))
+        item = known[name]
+        if ("value" in params) == ("option" in params):
+            raise ValueError("Give exactly one of value or option")
+        if "option" in params:
+            if "options" not in item: raise ValueError("This property has no named choices; give value")
+            matches = [i for i, option in enumerate(item["options"]) if option == params["option"]]
+            if len(matches) != 1:
+                raise ValueError("'%s' is not one of: %s" % (params["option"], ", ".join(item["options"][:64])))
+            value = matches[0]
+        else:
+            value = params["value"]
+            if item["type"] == "boolean":
+                if type(value) is not bool: raise ValueError(name + " takes true or false")
+            elif item["type"] == "integer":
+                if isinstance(value, bool) or not isinstance(value, int): raise ValueError(name + " takes an integer")
+                if "options" in item and not 0 <= value < len(item["options"]):
+                    raise IndexError(name + " out of range: it has %d choices" % len(item["options"]))
+            elif item["type"] == "number":
+                value = finite_number(value, name)
+            elif not isinstance(value, str) or len(value) > 256:
+                raise ValueError(name + " takes a string of at most 256 characters")
+        return self._transaction([(device, name, value)], lambda: self._properties_record(device, path))
+
+    def _sidechain_switch(self, device):
+        return next((p for p in list(device.parameters)[:256] if str(p.name) == "S/C On"), None)
+
+    def _device_routing_record(self, device, path):
+        result = self._target_record(device, device_path=path, class_name=str(device.class_name))
+        for key in ("type", "channel"):
+            options = list(getattr(device, "available_input_routing_%ss" % key))[:256]
+            result["input_" + key] = str(getattr(device, "input_routing_" + key).display_name)
+            result["available_input_%ss" % key] = [str(option.display_name) for option in options]
+        switch = self._sidechain_switch(device)
+        result["sidechain_on"] = None if switch is None else bool(switch.value)
+        return result
+
+    def _routable_device(self, params, writing):
+        _, device, path = self._resolve_device(params, writing)
+        if not hasattr(device, "available_input_routing_types"):
+            raise ValueError("This device has no audio input of its own to route (no sidechain)")
+        return device, path
+
+    def _cmd_get_device_routing(self, params):
+        if set(params) - DEVICE_SELECTOR_FIELDS: raise ValueError("Unknown device field")
+        return self._device_routing_record(*self._routable_device(params, False))
+
+    def _cmd_set_device_routing(self, params):
+        if set(params) - DEVICE_SELECTOR_FIELDS - {"input_type", "input_channel", "sidechain_on"}:
+            raise ValueError("Unknown device routing field")
+        device, path = self._routable_device(params, True)
+        if not {"input_type", "input_channel", "sidechain_on"} & set(params):
+            raise ValueError("No routing change requested")
+        old_type, old_channel = device.input_routing_type, device.input_routing_channel
+        new_type = None
+        if "input_type" in params:
+            new_type = self._routing_choice(params["input_type"], list(device.available_input_routing_types)[:256])
+        elif "input_channel" in params:
+            self._routing_choice(params["input_channel"], list(device.available_input_routing_channels)[:256])
+        switch = old_switch = None
+        if "sidechain_on" in params:
+            if type(params["sidechain_on"]) is not bool: raise ValueError("sidechain_on must be boolean")
+            switch = self._sidechain_switch(device)
+            if switch is None: raise ValueError("This device has no S/C On switch")
+            old_switch = switch.value
+        def restore():
+            try:
+                device.input_routing_type = old_type
+                device.input_routing_channel = old_channel
+                if switch is not None: switch.value = old_switch
+                return True
+            except Exception:
+                return False
+        if new_type is not None:
+            device.input_routing_type = new_type
+        if switch is not None:
+            switch.value = switch.max if params["sidechain_on"] else switch.min
+        state = {"channel": "input_channel" in params}
+        def step():
+            if state["channel"]:
+                state["channel"] = False
+                try:
+                    # The channel list belongs to the type, so it is read after the type has changed.
+                    device.input_routing_channel = self._routing_choice(
+                        params["input_channel"], list(device.available_input_routing_channels)[:256])
+                except Exception as error:
+                    raise CommandFailure("mutation_failed", str(error), {"rollback_complete": restore()})
+                return _WAIT_FOR_TICK
+            return self._device_routing_record(device, path)
+        return DeferredOperation(step, max_ticks=10)
+
+    def _existing_file(self, path, label):
+        if not isinstance(path, str) or not path or len(path) > 1024:
+            raise ValueError(label + " must be the path of a file on the machine running Live")
+        if not os.path.isabs(path):
+            raise ValueError(label + " must be absolute (got: %s)" % path)
+        if not os.path.isfile(path):
+            raise ValueError("No such file on the machine running Live: %s" % path)
+        return path
+
+    # ── Clip properties ──────────────────────────────────────────────────────
+
+    def _any_clip(self, params, writing):
+        """A Session or Arrangement clip of any type, with its location and index."""
+        track, kind, _ = self._resolve_track(params, writing)
+        if kind != "track": raise ValueError("Clips require a regular track")
+        location = params.get("location")
+        if location not in ("session", "arrangement"):
+            raise ValueError("An explicit location (session or arrangement) is required")
+        if location == "session":
+            slots = track.clip_slots
+            index = strict_index(params.get("clip_index"), "clip_index", len(slots))
+            if not slots[index].has_clip: raise ValueError("Session slot is empty")
+            clip = slots[index].clip
+        else:
+            clips = self._arrangement_clips(track)
+            index = strict_index(params.get("clip_index"), "clip_index", len(clips))
+            clip = clips[index]
+        self._check_identity(clip, params.get("clip_id"), False)
+        self._clip_track = track
+        return clip, location, index
+
+    def _clip_properties_record(self, clip, location, index):
+        out = self._target_record(clip, location=location, clip_index=index,
+                                  is_midi_clip=bool(getattr(clip, "is_midi_clip", False)),
+                                  is_audio_clip=bool(getattr(clip, "is_audio_clip", False)))
+        def read(key, kind, source=None):
+            try:
+                out[key] = kind(getattr(clip, source or key))
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                out[key] = None
+        for key in ("muted", "looping"): read(key, bool)
+        for key in ("loop_start", "loop_end", "start_marker", "end_marker", "length"): read(key, float)
+        read("color_index", int)
+        if location == "arrangement":
+            for key in ("start_time", "end_time"): read(key, float)
+        if out["is_audio_clip"]:
+            read("warping", bool); read("warp_mode", int); read("gain", float); read("pitch_coarse", int)
+            read("pitch_fine", float); read("gain_display", str, "gain_display_string"); read("file_path", str)
+            read("available_warp_modes", lambda modes: [int(mode) for mode in list(modes)[:16]])
+        return out
+
+    def _cmd_get_clip_properties(self, params):
+        if set(params) - CLIP_SELECTOR_FIELDS: raise ValueError("Unknown clip field")
+        return self._clip_properties_record(*self._any_clip(params, False))
+
+    def _cmd_set_clip_properties(self, params):
+        if set(params) - CLIP_SELECTOR_FIELDS - set(CLIP_PROPERTY_FIELDS): raise ValueError("Unknown clip field")
+        clip, location, index = self._any_clip(params, True)
+        wanted = [key for key in CLIP_PROPERTY_FIELDS if key in params]
+        if not wanted: raise ValueError("No clip change requested")
+        if not getattr(clip, "is_audio_clip", False):
+            for key in CLIP_AUDIO_ONLY_FIELDS:
+                if key in params: raise ValueError(key + " applies only to an audio clip")
+        if location == "arrangement" and any(key in params for key in CLIP_SESSION_ONLY_FIELDS):
+            raise ValueError("On the Arrangement a clip's length follows its loop points, and a longer clip would "
+                             "overwrite its neighbour; change its length with edit_arrangement_clip trim instead")
+        if location == "arrangement" and "warping" in params:
+            raise ValueError("Switching warp changes the length of a clip on the Arrangement, by an amount Live "
+                             "decides, and it could run over the next clip; set warp on a Session clip or before placing the file")
+        values = {}
+        for key in wanted:
+            value = params[key]
+            if key == "name":
+                if not isinstance(value, str) or len(value) > 256: raise ValueError("name must be a string of at most 256 characters")
+            elif key in ("muted", "looping", "warping"):
+                if type(value) is not bool: raise ValueError(key + " must be true or false")
+            elif key == "color_index":
+                if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 69:
+                    raise ValueError("color_index must be an integer 0..69")
+            elif key == "pitch_coarse":
+                if isinstance(value, bool) or not isinstance(value, int) or not -48 <= value <= 48:
+                    raise ValueError("pitch_coarse must be an integer from -48 to 48 semitones")
+            elif key == "warp_mode":
+                modes = [int(mode) for mode in list(getattr(clip, "available_warp_modes", range(7)))]
+                if isinstance(value, bool) or not isinstance(value, int) or value not in modes:
+                    raise ValueError("warp_mode must be one of %s for this clip" % modes)
+            elif key == "gain": value = finite_number(value, "gain", 0, 1)
+            elif key == "pitch_fine": value = finite_number(value, "pitch_fine", -50, 50)
+            else: value = finite_number(value, key)
+            values[key] = value
+        if (location == "arrangement" and not getattr(clip, "warping", True)
+                and ("pitch_coarse" in values or "pitch_fine" in values)):
+            # Seen on Live 12.4.1: an unwarped clip plays slower when pitched
+            # down, so it gets longer: an octave down doubles it.
+            semitones = (values.get("pitch_coarse", clip.pitch_coarse) - clip.pitch_coarse
+                         + (values.get("pitch_fine", clip.pitch_fine) - clip.pitch_fine) / 100.0)
+            start, length = float(clip.start_time), float(clip.end_time) - float(clip.start_time)
+            longer = length * 2.0 ** (-semitones / 12.0)
+            if longer > length:
+                self._arrangement_require_free(self._clip_track, start, start + longer, ignore=(clip,))
+        changes = [(clip, key, values[key]) for key in ("looping", "warping", "warp_mode") if key in values]
+        for first, last in (("loop_start", "loop_end"), ("start_marker", "end_marker")):
+            if first not in values and last not in values:
+                continue
+            start, end = values.get(first, float(getattr(clip, first))), values.get(last, float(getattr(clip, last)))
+            if start >= end: raise ValueError("%s must be before %s" % (first, last))
+            # Never let the start pass the end on the way there.
+            order = (last, first) if end > float(getattr(clip, first)) else (first, last)
+            changes.extend((clip, key, values[key]) for key in order if key in values)
+        changes.extend((clip, key, values[key]) for key in ("name", "color_index", "muted", "gain", "pitch_coarse", "pitch_fine") if key in values)
+        return self._transaction(changes, lambda: self._clip_properties_record(clip, location, index))
+
+    # ── Automation ───────────────────────────────────────────────────────────
+    # Seen on Live 12.4.1: only a Session clip can be given an envelope; an
+    # Arrangement clip refuses. Copying a Session clip into the Arrangement
+    # writes its envelopes onto the track for the beats it covers (only for the
+    # parameters it has envelopes for), and deleting the copy leaves that
+    # automation in place. So Arrangement automation is written with a
+    # temporary carrier clip. Return and master tracks have no clips, so there
+    # is no way to reach their automation from here.
+
+    def _automation_parameter(self, track, kind, params):
+        if ("mixer_parameter" in params) == ("parameter_index" in params):
+            raise ValueError("Name the parameter in exactly one way: mixer_parameter, or device_path with parameter_index")
+        if "mixer_parameter" in params:
+            which = params["mixer_parameter"]
+            mixer = track.mixer_device
+            if which in ("volume", "panning"):
+                if "send_index" in params: raise ValueError("send_index goes with mixer_parameter 'send'")
+                return getattr(mixer, which)
+            if which != "send":
+                raise ValueError("mixer_parameter must be volume, panning or send")
+            sends = list(getattr(mixer, "sends", ())) if kind != "master" else []
+            return sends[strict_index(params.get("send_index"), "send_index", len(sends))]
+        if "send_index" in params: raise ValueError("send_index goes with mixer_parameter 'send'")
+        _, device, _ = self._resolve_device(params)
+        parameters = device.parameters
+        parameter = parameters[strict_index(params.get("parameter_index"), "parameter_index", len(parameters))]
+        self._check_identity(parameter, params.get("parameter_id"), False)
+        return parameter
+
+    def _automation_parameter_record(self, parameter):
+        return dict(self._parameter_report(parameter), name=str(parameter.name),
+                    parameter_id=self._identity_for(parameter))
+
+    def _automation_state(self, parameter):
+        try:
+            state = int(parameter.automation_state)
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            return None
+        return AUTOMATION_STATES[state] if 0 <= state < len(AUTOMATION_STATES) else str(state)
+
+    def _automation_session_clip(self, track, kind, params, writing):
+        if kind != "track": raise ValueError("Clips require a regular track")
+        slots = track.clip_slots
+        slot = slots[strict_index(params.get("clip_index"), "clip_index", len(slots))]
+        if not slot.has_clip: raise ValueError("Session slot is empty")
+        self._check_identity(slot.clip, params.get("clip_id"), False)
+        return slot.clip
+
+    def _automation_events(self, params, parameter):
+        raw = params.get("points")
+        if not isinstance(raw, list) or not 1 <= len(raw) <= AUTOMATION_MAX_POINTS:
+            raise ValueError("points must be a list of 1 to %d points" % AUTOMATION_MAX_POINTS)
+        pieces = params.get("curve_points", 16)
+        if isinstance(pieces, bool) or not isinstance(pieces, int) or not 2 <= pieces <= 64:
+            raise ValueError("curve_points must be an integer from 2 to 64")
+        if not getattr(parameter, "is_enabled", True): raise ValueError("Parameter is disabled")
+        points = []
+        for point in raw:
+            if not isinstance(point, dict) or set(point) - {"time", "value", "display_value", "curve"}:
+                raise ValueError("Each point is {time, value or display_value, optional curve}")
+            if ("value" in point) == ("display_value" in point):
+                raise ValueError("Give exactly one of value or display_value in each point")
+            time_ = finite_number(point.get("time"), "time", 0)
+            value = (finite_number(point["value"], "parameter", parameter.min, parameter.max) if "value" in point
+                     else self._automation_display_value(parameter, point["display_value"]))
+            if getattr(parameter, "is_quantized", False) and value != int(value):
+                raise ValueError("Quantized value must be an integer")
+            curve = point.get("curve", "linear")
+            if curve not in AUTOMATION_CURVES:
+                raise ValueError("Unknown curve; use one of " + ", ".join(AUTOMATION_CURVES))
+            if points and time_ < points[-1][0]:
+                raise ValueError("Points must be in time order")
+            points.append((time_, value, curve))
+        return expand_automation_points(points, pieces)
+
+    def _automation_display_value(self, parameter, text):
+        # Faders read "-inf dB" at the bottom, which the general display
+        # search cannot step over; the dB search can.
+        decibels = re.fullmatch(r"\s*(-inf|[-+]?(?:\d+(?:\.\d+)?|\.\d+))\s*dB\s*", text, re.I) if isinstance(text, str) else None
+        if decibels and not getattr(parameter, "is_quantized", False):
+            wanted = decibels.group(1).lower()
+            return self._value_for_db(parameter, "-inf" if wanted == "-inf" else float(wanted))
+        return self._value_for_display(parameter, text)
+
+    def _envelope_event(self, time_, value):
+        try:
+            import Live
+            return Live.Envelope.EnvelopeEvent(float(time_), float(value))
+        except ImportError:
+            return _EnvelopeEventStandIn(float(time_), float(value))
+
+    def _cmd_write_automation(self, params):
+        if set(params) - AUTOMATION_FIELDS - {"action", "points", "curve_points"}:
+            raise ValueError("Unknown automation field")
+        action = params.get("action", "write")
+        if action not in ("write", "clear"): raise ValueError("action must be write or clear")
+        self._check_safety("write_automation", category=self._safety_category("write_automation", params))
+        track, kind, index = self._resolve_track(params, True)
+        location = params.get("location")
+        if location not in ("session", "arrangement"):
+            raise ValueError("An explicit location (session or arrangement) is required")
+        if kind != "track":
+            raise ValueError("Automation needs a regular track: return and master tracks have no clips to carry it")
+        parameter = self._automation_parameter(track, kind, params)
+        result = {"parameter": None, "location": location}
+        if action == "clear":
+            if location != "session":
+                raise ValueError("Live offers no call that removes Arrangement automation; write flat points over it or delete it by hand")
+            if "points" in params: raise ValueError("clear takes no points")
+            clip = self._automation_session_clip(track, kind, params, True)
+            clip.clear_envelope(parameter)
+            result.update(cleared=True, parameter=self._automation_parameter_record(parameter))
+            return result
+        if location == "session":
+            clip = self._automation_session_clip(track, kind, params, True)
+            events = self._automation_events(params, parameter)
+            end = max(float(getattr(clip, "loop_end", 0.0)), float(getattr(clip, "end_marker", 0.0)))
+            if events[-1][0] > end + ARRANGEMENT_EPSILON:
+                raise ValueError("Every point must be inside the clip (0 to %g beats)" % end)
+            envelope = clip.automation_envelope(parameter)
+            if envelope is None:
+                envelope = clip.create_automation_envelope(parameter)
+            self._write_envelope(envelope, events, 0.0)
+            put_back = None
+        else:
+            if "clip_index" in params or "clip_id" in params:
+                raise ValueError("Arrangement automation is addressed by song beats, not by a clip")
+            events = self._automation_events(params, parameter)
+            if events[-1][0] - events[0][0] < MIN_ARRANGEMENT_CLIP_LENGTH:
+                raise ValueError("Arrangement automation needs at least two points at different times")
+            put_back = self._keeping_playhead(lambda: self._write_arrangement_automation(track, parameter, events))
+        state = self._automation_state(parameter)
+        result.update(parameter=self._automation_parameter_record(parameter), points_written=len(events),
+                      first_time=events[0][0], last_time=events[-1][0], automation_state=state)
+        if put_back is not None:
+            result.update(clips_put_back=put_back, automated=state not in (None, "none"))
+        return result
+
+    def _write_envelope(self, envelope, events, origin):
+        first, last = events[0][0] - origin, events[-1][0] - origin
+        envelope.delete_events_in_range(first - ARRANGEMENT_EPSILON, last + ARRANGEMENT_EPSILON)
+        for time_, value in events:
+            envelope.create_event(self._envelope_event(time_ - origin, value))
+
+    def _silence_file(self):
+        """A tenth of a second of silence: the carrier clip on an audio track."""
+        import struct
+        import tempfile
+        folder = os.path.join(tempfile.gettempdir(), "ableton-mcp")
+        path = os.path.join(folder, "silence.wav")
+        data = b"\x00\x00" * 4410
+        if not os.path.isfile(path) or os.path.getsize(path) != 44 + len(data):
+            if not os.path.isdir(folder):
+                os.makedirs(folder)
+            with open(path, "wb") as handle:
+                handle.write(b"RIFF" + struct.pack("<I", 36 + len(data)) + b"WAVEfmt "
+                             + struct.pack("<IHHIIHH", 16, 1, 1, 44100, 88200, 2, 16)
+                             + b"data" + struct.pack("<I", len(data)) + data)
+        return path
+
+    def _arrangement_place(self, track, clip, start):
+        """Copy clip to start, on top of whatever is there, and return the copy."""
+        length = float(clip.length)
+        placed = track.duplicate_clip_to_arrangement(clip, float(start))
+        if placed is not None:
+            return placed
+        for current in self._arrangement_clips(track):
+            if abs(current.start_time - start) < ARRANGEMENT_EPSILON and abs(current.end_time - start - length) < 1e-3:
+                return current
+        raise CommandFailure("ownership_unknown", "Cannot identify the copied clip; inspect the set before retrying")
+
+    def _write_arrangement_automation(self, track, parameter, events):
+        start, end = events[0][0], events[-1][0]
+        length = end - start
+        slot = next((slot for slot in list(track.clip_slots)[:1024] if not slot.has_clip), None)
+        if slot is None:
+            raise CommandFailure(
+                "no_free_slot", "Writing Arrangement automation needs one empty Session slot on the track for a "
+                "moment; add a scene (edit_structure create_scene) and try again")
+        parked = []
+        try:
+            if getattr(track, "has_midi_input", False):
+                slot.create_clip(float(length))
+                carrier = slot.clip
+            else:
+                slot.create_audio_clip(self._silence_file())
+                carrier = slot.clip
+                carrier.warping = True
+                carrier.looping = False
+                carrier.end_marker = float(length)
+                carrier.loop_end = float(length)
+            if abs(float(carrier.length) - length) > 1e-3:
+                raise CommandFailure("mutation_failed", "Could not make a carrier clip of %g beats" % length,
+                                     {"rollback_complete": True})
+            self._write_envelope(carrier.create_automation_envelope(parameter), events, start)
+            in_the_way = [clip for clip in self._arrangement_clips(track)
+                          if clip.start_time < end - ARRANGEMENT_EPSILON and start < clip.end_time - ARRANGEMENT_EPSILON]
+            for clip in in_the_way:
+                home = float(clip.start_time)
+                parked.append((self._arrangement_copy(track, clip, self._arrangement_parking(track, end)), home))
+            try:
+                track.delete_clip(self._arrangement_place(track, carrier, start))
+                while parked:
+                    copy, home = parked[0]
+                    self._arrangement_place(track, copy, home)
+                    track.delete_clip(copy)
+                    parked.pop(0)
+            except CommandFailure:
+                raise
+            except Exception as error:
+                raise CommandFailure(
+                    "mutation_failed", "Writing the automation failed part-way: %s. Undo to put everything back.%s"
+                    % (error, "".join(" The clip that was at beat %g is parked at beat %g." % (home, copy.start_time)
+                                      for copy, home in parked)),
+                    {"rollback_complete": False, "parked": [{"home": home, "parked_at": float(copy.start_time)}
+                                                            for copy, home in parked]})
+            return len(in_the_way)
+        finally:
+            if slot.has_clip:
+                slot.delete_clip()
+
+    def _cmd_get_automation(self, params):
+        if set(params) - AUTOMATION_FIELDS - {"times"}:
+            raise ValueError("Unknown automation field")
+        track, kind, index = self._resolve_track(params)
+        parameter = self._automation_parameter(track, kind, params)
+        location = params.get("location")
+        if location not in ("session", "arrangement"):
+            raise ValueError("An explicit location (session or arrangement) is required")
+        times = params.get("times")
+        limit = 256 if location == "session" else 32
+        if times is not None:
+            if not isinstance(times, list) or not 1 <= len(times) <= limit:
+                raise ValueError("times must be a list of 1 to %d beats" % limit)
+            times = [finite_number(value, "time", 0) for value in times]
+        record = self._automation_parameter_record(parameter)
+        def point(time_, value):
+            value = float(value)
+            display = str(parameter.str_for_value(value)) if callable(getattr(parameter, "str_for_value", None)) else None
+            return {"time": time_, "value": value, "display": display}
+        if location == "session":
+            clip = self._automation_session_clip(track, kind, params, False)
+            envelope = clip.automation_envelope(parameter)
+            if envelope is None:
+                return {"has_envelope": False, "points": [], "parameter": record}
+            truncated = False
+            if times is None:
+                end = max(float(getattr(clip, "loop_end", 0.0)), float(getattr(clip, "end_marker", 0.0)))
+                times = sorted(set(float(event.time) for event in envelope.events_in_range(-1.0, end + 1.0)))
+                truncated, times = len(times) > 1024, times[:1024]
+            return {"has_envelope": True, "points": [point(t, envelope.value_at_time(t)) for t in times],
+                    "truncated": truncated, "parameter": record}
+        if times is None:
+            raise ValueError("Live cannot list Arrangement automation; give the song beats to sample in times")
+        song = self._song
+        if getattr(song, "is_playing", False):
+            raise ValueError("Stop playback first: reading Arrangement automation moves the playhead while playing is off")
+        home = float(song.current_song_time)
+        state = {"next": 0, "points": []}
+        song.current_song_time = times[0]
+        def step():
+            if getattr(song, "is_playing", False):
+                raise CommandFailure("execution_failed", "Playback started while sampling; the readings are incomplete")
+            wanted = times[state["next"]]
+            # A playhead write shows only on the next tick, and so does the value there.
+            if abs(float(song.current_song_time) - wanted) > 1e-3:
+                return _WAIT_FOR_TICK
+            state["points"].append(point(wanted, parameter.value))
+            state["next"] += 1
+            if state["next"] < len(times):
+                song.current_song_time = times[state["next"]]
+                return _WAIT_FOR_TICK
+            automation = self._automation_state(parameter)
+            return {"points": state["points"], "parameter": record, "automation_state": automation,
+                    "automated": automation not in (None, "none")}
+        def cleanup(failed):
+            if not getattr(song, "is_playing", False):
+                song.current_song_time = home
+                self._playhead_return = (home, times[min(state["next"], len(times) - 1)], _command_clock())
+        return DeferredOperation(step, cleanup, max_ticks=3 * len(times) + 4)
 
     def _cmd_reload_script(self, params):
         """Re-read this file from disk and switch this instance to the new code.
