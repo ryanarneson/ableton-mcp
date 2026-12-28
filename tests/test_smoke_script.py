@@ -89,3 +89,19 @@ def test_write_run_colours_the_scratch_track_it_created():
 def test_colour_that_live_did_not_keep_fails():
     live = FakeLive(kept_color=0)
     assert _run(live, write=True).failures == 1
+
+
+def test_target_option_chooses_the_live_to_check(monkeypatch):
+    """Safer than an environment variable: a misspelt option is an error."""
+    seen = {}
+
+    def no_live():
+        import os
+        seen["target"] = os.environ.get("ABLETON_TARGET")
+        raise RuntimeError("stop here")
+
+    monkeypatch.setenv("ABLETON_TARGET", "")     # so the script's own change is undone afterwards
+    monkeypatch.setattr(smoke_live.server, "get_ableton_connection", no_live)
+    monkeypatch.setattr(smoke_live, "load_target", lambda: type("T", (), {"host": "h", "port": 1, "name": "pc"})())
+    assert smoke_live.main(["--target", "pc"]) == 1
+    assert seen["target"] == "pc"

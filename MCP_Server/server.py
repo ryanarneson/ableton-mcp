@@ -7,14 +7,18 @@ from . import audio
 import json
 import logging
 import os
+import re
 import threading
 from dataclasses import dataclass, field
 from contextlib import asynccontextmanager
 from typing import AsyncIterator, Dict, Any, List, Literal, Union
 
 
-ABLETON_HOST = os.environ.get("ABLETON_HOST", "localhost")
-ABLETON_PORT = int(os.environ.get("ABLETON_PORT", "9877"))
+import hashlib
+import hmac
+import secrets
+
+from .targets import TargetError, load_target
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, 
@@ -29,11 +33,30 @@ class AbletonCommandError(Exception):
         self.error = error or {}
 
 
+class AbletonAuthError(Exception):
+    """The remote Live and this server could not prove the shared secret to each other.
+
+    reason: "rejected" (Live refused the secret), "outdated" (its Remote Script
+    has no authentication), or "unverified" (anything else).
+    """
+
+    def __init__(self, message, reason="unverified"):
+        super().__init__(message)
+        self.reason = reason
+
+
+def _auth_mac(secret: str, role: str, nonce: str, client_nonce: str) -> str:
+    message = f"ableton-mcp|{role}|{nonce}|{client_nonce}"
+    return hmac.new(secret.encode("utf-8"), message.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
 @dataclass
 class AbletonConnection:
     host: str
     port: int
     sock: socket.socket = None
+    # Shared secret of a Live on another machine (targets.json); None for local.
+    secret: str = field(default=None, repr=False)
 
     # One socket, several threads: tool calls run on the MCP worker while the
     # passive poller drains events on its own thread. Serialise so their
@@ -51,11 +74,59 @@ class AbletonConnection:
             self.sock.connect((self.host, self.port))
             self.sock.settimeout(None)
             logger.info(f"Connected to Ableton at {self.host}:{self.port}")
-            return True
         except Exception as e:
             logger.error(f"Failed to connect to Ableton at {self.host}:{self.port}: {str(e)}")
             self.disconnect()
             return False
+        if self.secret:
+            try:
+                self._authenticate()
+            except AbletonAuthError:
+                self.disconnect()
+                raise
+            except Exception as e:
+                self.disconnect()
+                raise AbletonAuthError(f"Authentication with Live at {self.host} did not complete: {e}") from e
+        return True
+
+    def _exchange(self, command_type: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        """One request and its reply, before the connection is in normal use."""
+        self.sock.settimeout(15.0)
+        self.sock.sendall(json.dumps({"type": command_type, "params": params}).encode("utf-8"))
+        return json.loads(self.receive_full_response(self.sock).decode("utf-8"))
+
+    def _authenticate(self):
+        """Prove the secret to Live and make Live prove it back.
+
+        The secret itself is never sent: each side sends an HMAC over two
+        fresh nonces. Commands after this are not encrypted or signed.
+        """
+        where = f"Live at {self.host}:{self.port}"
+        hello = self._exchange("hello", {})
+        if hello.get("status") != "success":
+            raise AbletonAuthError(
+                f"{where} runs a Remote Script without remote authentication ({hello.get('message')}). "
+                "Run `ableton-mcp-install-script` on that machine and restart Live.", "outdated")
+        offer = hello.get("result") or {}
+        nonce = offer.get("nonce")
+        if offer.get("auth") != "hmac-sha256" or not isinstance(nonce, str) or not nonce:
+            raise AbletonAuthError(
+                f"{where} did not ask for the secret configured for this target, so it cannot be verified "
+                "and nothing was sent. If Live is reached on this machine or through a tunnel, remove the "
+                "secret from the target.")
+        client_nonce = secrets.token_hex(32)
+        reply = self._exchange("authenticate", {
+            "client_nonce": client_nonce, "mac": _auth_mac(self.secret, "client", nonce, client_nonce)})
+        if reply.get("status") != "success":
+            raise AbletonAuthError(
+                f"{where} rejected the secret for this target. It must match the secret in remote.json "
+                "on the Live machine.", "rejected")
+        proof = (reply.get("result") or {}).get("mac")
+        if not isinstance(proof, str) or not hmac.compare_digest(
+                _auth_mac(self.secret, "server", nonce, client_nonce), proof):
+            raise AbletonAuthError(f"{where} did not prove it holds the secret, so no command was sent to it.")
+        self.sock.settimeout(None)
+        logger.info(f"Authenticated with {where}")
     
     def disconnect(self):
         """Disconnect from the Ableton Remote Script"""
@@ -251,11 +322,12 @@ def get_ableton_connection():
 
     # Connection doesn't exist or is invalid, create a new one
     if _ableton_connection is None:
+        target = load_target()      # a TargetError reaches the caller as it is
         max_attempts = 3
         for attempt in range(1, max_attempts + 1):
             try:
-                logger.info(f"Connecting to Ableton at {ABLETON_HOST}:{ABLETON_PORT} (attempt {attempt}/{max_attempts})...")
-                _ableton_connection = AbletonConnection(host=ABLETON_HOST, port=ABLETON_PORT)
+                logger.info(f"Connecting to Ableton at {target.host}:{target.port} (attempt {attempt}/{max_attempts})...")
+                _ableton_connection = AbletonConnection(host=target.host, port=target.port, secret=target.secret)
                 if _ableton_connection.connect():
                     logger.info("Created new persistent connection to Ableton")
                     # Every new connection may be to a different Live or script
@@ -268,6 +340,10 @@ def get_ableton_connection():
                     return _ableton_connection
                 else:
                     _ableton_connection = None
+            except AbletonAuthError:
+                # Retrying cannot help, and each failure costs a delay on Live's side.
+                _ableton_connection = None
+                raise
             except Exception as e:
                 logger.error(f"Connection attempt {attempt} failed: {str(e)}")
                 if _ableton_connection:
@@ -556,6 +632,35 @@ def _format_audio_clip_result(result, track_index: int, clip_index: int, request
     return text
 
 
+def _check_path_for_live_machine(path: str) -> None:
+    """Refuse a path that cannot be right on the machine Live runs on.
+
+    Live reads the file itself, from its own disk, which is another machine in
+    remote mode and another filesystem view when the server runs in WSL. The
+    Remote Script reports its platform; without that (an older script) the
+    path is passed on unchecked.
+    """
+    from .script_handshake import get_cached_script_info
+    platform = (get_cached_script_info() or {}).get("platform")
+    if platform == "win32":
+        if re.match(r"^[A-Za-z]:[\\/]", path) or path.startswith("\\\\"):
+            return
+        hint = ""
+        wsl = re.match(r"^/mnt/([A-Za-z])/(.+)$", path)
+        if wsl:
+            hint = f" This looks like a WSL path; Live would know it as {wsl.group(1).upper()}:\\" + wsl.group(2).replace("/", "\\") + "."
+        raise ValueError(
+            f"path is read by the machine running Live, which is Windows, so it must be an absolute "
+            f"Windows path such as C:\\Users\\me\\loop.wav (got {path!r}); nothing was sent.{hint}")
+    if platform in ("darwin", "linux"):
+        if path.startswith("/"):
+            return
+        system = "macOS" if platform == "darwin" else "Linux"
+        raise ValueError(
+            f"path is read by the machine running Live, which is {system}, so it must be an absolute "
+            f"path starting with / (got {path!r}); nothing was sent.")
+
+
 @mcp.tool()
 def create_audio_clip(ctx: Context, track_index: int, clip_index: int, path: str, warping: bool = None, target_id: str = None) -> str:
     """
@@ -568,8 +673,12 @@ def create_audio_clip(ctx: Context, track_index: int, clip_index: int, path: str
     Parameters:
     - track_index: The index of the audio track to create the clip in
     - clip_index: The index of the clip slot to create the clip in
-    - path: Absolute path to a supported audio file (e.g. a .wav). The target
-      track must be an audio track and the clip slot must be empty.
+    - path: Absolute path to a supported audio file (e.g. a .wav), on the
+      machine running Live and in that machine's own form (C:\\... when Live
+      is on Windows, /... on macOS). Live opens the file itself, so a path on
+      the MCP server's machine, a WSL path or a relative path does not work
+      and is refused. The target track must be an audio track and the clip
+      slot must be empty.
     - warping: Leave unset to keep Live's own choice. Live may auto-warp an
       imported file and round its length to a whole number of bars, which
       makes it drift against the set. Pass false to keep the file's own
@@ -583,6 +692,7 @@ def create_audio_clip(ctx: Context, track_index: int, clip_index: int, path: str
     """
     try:
         ableton = get_ableton_connection()
+        _check_path_for_live_machine(path)
         params = {"track_index": track_index, "clip_index": clip_index, "path": path}
         if warping is not None:
             params["warping"] = warping
@@ -1217,11 +1327,20 @@ async def record_audio(ctx: Context, seconds: float = 4.0, device: str = audio.D
     output through a Multi-Output Device. See the "Hearing your session" section of
     the README.
 
+    The recording is made by, and saved on, the machine running the MCP server.
+    When Live runs on another machine its output is not audible here, so this
+    tool refuses.
+
     Parameters:
     - seconds: How long to record (max 30)
     - device: Name of the loopback input to record from (default "BlackHole 2ch")
     """
     try:
+        target = load_target()
+        if target.is_remote:
+            raise RuntimeError(
+                f"Live runs on another machine ({target.host}); this tool records the audio of the machine "
+                "running the MCP server, which cannot hear it. Nothing was recorded.")
         recording = asyncio.create_task(asyncio.to_thread(audio.record, seconds, device))
         try:
             path = await asyncio.shield(recording)
@@ -1269,7 +1388,13 @@ async def analyze_audio_file(ctx: Context, path: str, start_s: float = None, end
     6 million decoded samples, 8 channels and 8..192 kHz. Does not render,
     overwrite, install dependencies, or access Live. Interpret musical results
     as heuristic estimates. Input file is never deleted.
+
+    path is an absolute path on the machine running the MCP server, which is
+    not the Live machine when Live is driven remotely. Relative paths are refused.
     """
+    if not os.path.isabs(path):
+        raise ToolError(
+            f"path must be an absolute path on the machine running the MCP server (got {path!r})")
     try:
         from .ears import analyze
     except ImportError as error:

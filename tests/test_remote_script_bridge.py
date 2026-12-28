@@ -40,8 +40,7 @@ def _load_script_module(fresh=False):
     """Import the Live-side script with _Framework stubbed out.
 
     Each call re-executes the module, so ``fresh`` is only a readability hint
-    at call sites that depend on module-level state being re-evaluated (the
-    ABLETON_MCP_HOST lookup).
+    at call sites that depend on module-level state being re-evaluated.
     """
     framework = types.ModuleType("_Framework")
     control_surface_mod = types.ModuleType("_Framework.ControlSurface")
@@ -91,16 +90,9 @@ def make_instance(script_module, application=None):
 # ------------------------------------------------------------------ binding
 
 def test_socket_binds_loopback_by_default(script_module):
-    """The command surface is unauthenticated: it must not listen publicly
-    unless the user opts in via ABLETON_MCP_HOST."""
+    """Local clients are not authenticated, so the default is loopback only.
+    Opting in to more is covered in tests/test_remote_connection_auth.py."""
     assert script_module.HOST == "127.0.0.1"
-
-
-def test_bind_host_is_overridable_for_remote_setups(monkeypatch):
-    """Running Live and the MCP server on separate machines stays possible,
-    but only as a deliberate choice."""
-    monkeypatch.setenv("ABLETON_MCP_HOST", "0.0.0.0")
-    assert _load_script_module(fresh=True).HOST == "0.0.0.0"
 
 
 def test_repo_and_bundled_copies_are_identical():

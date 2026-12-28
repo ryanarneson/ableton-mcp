@@ -12,6 +12,10 @@ import json
 import threading
 import time
 import traceback
+import sys
+import binascii
+import hashlib
+import hmac
 
 # Change queue import for Python 2
 try:
@@ -21,16 +25,21 @@ except ImportError:
 
 # Constants for socket communication
 DEFAULT_PORT = 9877
-# Loopback, not 0.0.0.0. This socket takes unauthenticated commands that import
-# arbitrary absolute paths, load browser items and drive the transport, so
-# anything that can reach the port controls the DAW. Binding every interface
-# exposed that to the whole local network — and to any network the machine is
-# routable from.
+# Loopback unless the user opts in. This socket takes commands that import
+# absolute paths, load browser items and drive the transport, so anything that
+# can use the port controls the DAW.
 #
-# Running Live and the MCP server on different machines is the one legitimate
-# reason to widen this; set ABLETON_MCP_HOST to do so deliberately, and put it
-# behind a trusted network or an explicit relay.
-HOST = os.environ.get("ABLETON_MCP_HOST", "127.0.0.1")
+# Running Live and the MCP server on different machines is the one reason to
+# widen it. That takes a remote.json on this machine (see load_remote_config):
+# a listen address, an allowlist of client IPs and a shared secret that every
+# non-local connection must prove it holds. An environment variable alone no
+# longer opens the port.
+HOST = "127.0.0.1"
+REMOTE_AUTH = "hmac-sha256"
+# Short enough to read off one screen and type on another: a 4-digit PIN.
+MIN_SECRET_LENGTH = 4
+AUTH_TIMEOUT = 10.0          # seconds an unauthenticated remote peer may idle
+AUTH_FAILURE_DELAY = 1.0     # seconds before a failed proof is answered
 
 # A command that never completes must not grow the buffer without bound.
 # Generous enough for a large add_notes_to_clip payload.
@@ -40,7 +49,7 @@ EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.9.3"
+SCRIPT_VERSION = "1.10.1"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -294,6 +303,120 @@ def load_safety_config():
     if len(text) > 65536:
         raise ValueError("Safety configuration exceeds 64 KiB")
     return validate_safety_config(json.loads(text))
+
+
+def _is_ipv4(value):
+    if not isinstance(value, str):
+        return False
+    parts = value.split(".")
+    return len(parts) == 4 and all(p.isdigit() and len(p) <= 3 and int(p) <= 255 for p in parts)
+
+
+def is_loopback(address):
+    return _is_ipv4(address) and address.startswith("127.")
+
+
+def validate_remote_config(raw):
+    """remote.json: every field is required, nothing else is accepted."""
+    fields = ("listen", "allow_clients", "secret")
+    if not isinstance(raw, dict) or set(raw) != set(fields):
+        raise ValueError("Remote configuration must be an object with exactly: " + ", ".join(fields))
+    if not _is_ipv4(raw["listen"]):
+        raise ValueError("listen must be an IPv4 address such as 0.0.0.0")
+    clients = raw["allow_clients"]
+    if not isinstance(clients, list) or not clients or len(clients) > 64 or not all(_is_ipv4(c) for c in clients):
+        raise ValueError("allow_clients must be a non-empty list of IPv4 addresses")
+    secret = raw["secret"]
+    if not isinstance(secret, str) or not MIN_SECRET_LENGTH <= len(secret) <= 1024:
+        raise ValueError("secret must be a string of at least %d characters" % MIN_SECRET_LENGTH)
+    return {"listen": raw["listen"], "allow_clients": list(clients), "secret": secret}
+
+
+def load_remote_config():
+    """None when remote mode is off (no file). Raises when the file is unusable."""
+    explicit = os.environ.get("ABLETON_MCP_REMOTE_CONFIG")
+    path = explicit or os.path.join(os.path.expanduser("~"), ".config", "ableton-mcp", "remote.json")
+    if not explicit and not os.path.exists(path):
+        return None
+    with open(path, "r") as source:
+        text = source.read(65537)
+    if len(text) > 65536:
+        raise ValueError("Remote configuration exceeds 64 KiB")
+    return validate_remote_config(json.loads(text))
+
+
+def bind_address():
+    """(address to listen on, problem or None). Any doubt means loopback."""
+    try:
+        config = load_remote_config()
+    except Exception as error:
+        return HOST, "remote.json is unusable, so only this machine can connect: " + str(error)
+    return (config["listen"] if config else HOST), None
+
+
+def auth_mac(secret, role, nonce, client_nonce):
+    message = "ableton-mcp|%s|%s|%s" % (role, nonce, client_nonce)
+    return hmac.new(secret.encode("utf-8"), message.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+class ConnectionGate(object):
+    """Decides, per connection, what a peer may send.
+
+    A local peer is trusted as before. Any other peer must be on the allowlist
+    and then prove it holds the secret: it asks for a nonce (hello) and answers
+    with an HMAC over that nonce and one of its own (authenticate). The secret
+    never crosses the network, and a recorded exchange cannot be replayed.
+    The commands that follow are neither encrypted nor signed.
+    """
+    def __init__(self, peer):
+        self.peer = peer
+        self.local = is_loopback(peer)
+        self.admitted = self.authenticated = self.local
+        self._secret = self._nonce = None
+        if not self.local:
+            try:
+                config = load_remote_config()
+            except Exception:
+                config = None
+            if config and peer in config["allow_clients"]:
+                self.admitted = True
+                self._secret = config["secret"]
+
+    @staticmethod
+    def _refuse(code, message):
+        return {"status": "error", "message": message, "error": {"code": code, "details": {}}}, True
+
+    def handle(self, command):
+        """None: pass the command on. Otherwise (reply, close the connection)."""
+        kind = command.get("type") if isinstance(command, dict) else None
+        if self.authenticated:
+            if kind == "hello":
+                return {"status": "success", "result": {
+                    "auth": "none" if self.local else REMOTE_AUTH, "authenticated": True}}, False
+            return None
+        if not self.admitted:
+            return self._refuse("auth_required", "This client is not allowed to connect")
+        if kind == "hello":
+            self._nonce = binascii.hexlify(os.urandom(32)).decode("ascii")
+            return {"status": "success", "result": {
+                "auth": REMOTE_AUTH, "authenticated": False, "nonce": self._nonce}}, False
+        if kind == "authenticate":
+            params = command.get("params")
+            nonce, self._nonce = self._nonce, None      # one attempt per nonce
+            client_nonce = params.get("client_nonce") if isinstance(params, dict) else None
+            proof = params.get("mac") if isinstance(params, dict) else None
+            if (nonce is None or not isinstance(client_nonce, str) or not isinstance(proof, str)
+                    or not re.match(r"^[0-9a-f]{32,128}$", client_nonce)
+                    or not hmac.compare_digest(auth_mac(self._secret, "client", nonce, client_nonce).encode("ascii"),
+                                               proof.encode("utf-8"))):
+                return self._refuse("auth_failed", "Authentication failed")
+            self.authenticated = True
+            return {"status": "success", "result": {
+                "authenticated": True, "mac": auth_mac(self._secret, "server", nonce, client_nonce)}}, False
+        return self._refuse(
+            "auth_required",
+            "Authentication required: this Live accepts remote clients only with the shared secret "
+            "(set it for this target in targets.json on the client machine)")
 
 
 _WAIT_FOR_TICK = object()
@@ -591,7 +714,11 @@ class AbletonMCP(ControlSurface):
         try:
             self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self.server.bind((HOST, DEFAULT_PORT))
+            host, problem = bind_address()
+            if problem:
+                self.log_message(problem)
+                self.show_message("AbletonMCP: " + problem)
+            self.server.bind((host, DEFAULT_PORT))
             self.server.listen(5)  # Allow up to 5 pending connections
             
             self.running = True
@@ -599,7 +726,7 @@ class AbletonMCP(ControlSurface):
             self.server_thread.daemon = True
             self.server_thread.start()
             
-            self.log_message("Server started on port " + str(DEFAULT_PORT))
+            self.log_message("Server started on %s port %d" % (host, DEFAULT_PORT))
         except Exception as e:
             self.log_message("Error starting server: " + str(e))
             self.show_message("AbletonMCP: Error starting server - " + str(e))
@@ -626,7 +753,7 @@ class AbletonMCP(ControlSurface):
                     # Handle client in a separate thread
                     client_thread = threading.Thread(
                         target=self._handle_client,
-                        args=(client,)
+                        args=(client, address[0])
                     )
                     client_thread.daemon = True
                     client_thread.start()
@@ -649,10 +776,12 @@ class AbletonMCP(ControlSurface):
         except Exception as e:
             self.log_message("Server thread error: " + str(e))
     
-    def _handle_client(self, client):
+    def _handle_client(self, client, peer=HOST):
         """Handle communication with a connected client"""
         self.log_message("Client handler started")
-        client.settimeout(None)  # No timeout for client socket
+        gate = ConnectionGate(peer)
+        # A remote peer gets a short leash until it has proved itself.
+        client.settimeout(None if gate.authenticated else AUTH_TIMEOUT)
         # Accumulate raw bytes, never per-chunk text. A multi-byte UTF-8
         # character (an accented clip name, an emoji) can straddle two recv()
         # boundaries; decoding each chunk on its own raises there, and the old
@@ -662,7 +791,9 @@ class AbletonMCP(ControlSurface):
         buffer = b''
 
         try:
-            while self.running:
+            if not gate.admitted:
+                self.log_message("Refused connection from " + str(peer) + ": not on the remote allowlist")
+            while self.running and gate.admitted:
                 try:
                     # Receive data
                     data = client.recv(8192)
@@ -688,6 +819,19 @@ class AbletonMCP(ControlSurface):
                         continue
 
                     buffer = b''  # Clear buffer after successful parse
+
+                    gated = gate.handle(command)
+                    if gated is not None:
+                        reply, close = gated
+                        if close:
+                            self.log_message("Refused %s: %s" % (peer, reply.get("message")))
+                            time.sleep(AUTH_FAILURE_DELAY)
+                        client.sendall(json.dumps(reply).encode('utf-8'))
+                        if close:
+                            break
+                        if gate.authenticated:
+                            client.settimeout(None)
+                        continue
 
                     self.log_message("Received command: " + str(command.get("type", "unknown") if isinstance(command, dict) else "invalid"))
 
@@ -1129,6 +1273,8 @@ class AbletonMCP(ControlSurface):
             "passive_listeners": True,
             "write_identity_check": True,
             "load_track_types": list(TRACK_TYPES),
+            "platform": sys.platform,
+            "remote_auth": REMOTE_AUTH,
         }
     
     def _safe_song_property(self, attr, cast, default):

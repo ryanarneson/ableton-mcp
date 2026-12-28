@@ -3,14 +3,15 @@
 
     uv run python scripts/smoke_live.py            # read-only checks
     uv run python scripts/smoke_live.py --write    # also create a scratch track
+    uv run python scripts/smoke_live.py --target pc    # the Live on another machine
 
 --write appends one MIDI track named "MCP smoke test", writes three notes into
 it, reads them back and sets the track's colour. It then tries to delete the track; deletion is off by
 default in the safety policy (docs/integration-safety.md), so the track is
 usually left behind for you to delete. Use an empty or throwaway set.
 
-Honours ABLETON_HOST / ABLETON_PORT, so it also covers "Live on the other
-machine". Exits 0 when every check passes, 1 otherwise.
+Honours ABLETON_TARGET (targets.json) and ABLETON_HOST / ABLETON_PORT, so it
+also covers "Live on the other machine". Exits 0 when every check passes, 1 otherwise.
 """
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), os.p
 
 from MCP_Server import server  # noqa: E402
 from MCP_Server.remote_script_install import EXPECTED_REMOTE_SCRIPT_VERSION  # noqa: E402
+from MCP_Server.targets import load_target  # noqa: E402
 
 SCRATCH_NAME = "MCP smoke test"
 SCRATCH_NOTES = [
@@ -169,11 +171,16 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--write", action="store_true",
                         help="also create a scratch track and round-trip notes")
+    parser.add_argument("--target", metavar="NAME",
+                        help="check the Live named in targets.json (same as ABLETON_TARGET=NAME)")
     args = parser.parse_args(argv)
+    if args.target:
+        os.environ["ABLETON_TARGET"] = args.target
 
     logging.getLogger().setLevel(logging.WARNING)  # the server logs every command at INFO
-    print(f"Live at {server.ABLETON_HOST}:{server.ABLETON_PORT}")
     try:
+        target = load_target()
+        print(f"Live at {target.host}:{target.port} (target '{target.name}')")
         connection = server.get_ableton_connection()
     except Exception as error:
         print(f"FAIL  connect: {error}")

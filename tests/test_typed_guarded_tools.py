@@ -122,7 +122,7 @@ class _FakeLiveConnection:
     """Stands in for AbletonConnection: connects, and answers get_script_info."""
     version = "0.0.0"
 
-    def __init__(self, host, port):
+    def __init__(self, host, port, secret=None):
         self.sock = None
 
     def connect(self):
