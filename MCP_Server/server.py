@@ -10,7 +10,7 @@ import os
 import threading
 from dataclasses import dataclass, field
 from contextlib import asynccontextmanager
-from typing import AsyncIterator, Dict, Any, List, Union
+from typing import AsyncIterator, Dict, Any, List, Literal, Union
 
 
 ABLETON_HOST = os.environ.get("ABLETON_HOST", "localhost")
@@ -769,12 +769,18 @@ def set_arrangement_clip_name(ctx: Context, track_index: int, clip_index: int, n
         return f"Error setting arrangement clip name: {str(e)}"
 
 @mcp.tool()
-def load_instrument_or_effect(ctx: Context, track_index: int, uri: str, target_id: str = None) -> str:
+def load_instrument_or_effect(
+    ctx: Context, track_index: int, uri: str, target_id: str = None,
+    track_type: Literal["track", "return", "master"] = "track",
+) -> str:
     """
-    Load an instrument or effect onto a track using its URI.
+    Load an instrument or effect onto a track, return track or the master track using its URI.
 
     Parameters:
-    - track_index: The index of the track to load the instrument on
+    - track_index: The index of the track within the track_type list (0 for master)
+    - track_type: "track" (default), "return" or "master". Returns and the
+      master take audio effects only; Live answers an instrument by creating a
+      new MIDI track, which is reported as an error (undo removes it).
     - uri: The URI of the instrument or effect to load (e.g., 'query:Synths#Instrument%20Rack:Bass:FileId_5116')
     - target_id: Optional. The track's target_id from get_target_identity. When
       given, Live refuses the write unless the track at track_index is still
@@ -782,19 +788,28 @@ def load_instrument_or_effect(ctx: Context, track_index: int, uri: str, target_i
     """
     try:
         ableton = get_ableton_connection()
-        result = ableton.send_command("load_browser_item", dict({
-            "track_index": track_index,
-            "item_uri": uri
-        }, **_identity_fields(target_id)))
-        
+        params = dict({"track_index": track_index, "item_uri": uri}, **_identity_fields(target_id))
+        where = f"track {track_index}"
+        if track_type != "track":
+            from .script_handshake import get_cached_script_info
+            info = get_cached_script_info() or {}
+            if track_type not in (info.get("load_track_types") or ()):
+                # An older script ignores track_type and loads onto a regular track.
+                raise RuntimeError(
+                    f"The loaded Remote Script (version {info.get('script_version')!r}) cannot load onto "
+                    f"a {track_type} track, so nothing was sent. Run `ableton-mcp-install-script` and restart Ableton Live.")
+            params["track_type"] = track_type
+            where = "the master track" if track_type == "master" else f"return track {track_index}"
+        result = ableton.send_command("load_browser_item", params)
+
         # Check if the instrument was loaded successfully
         if result.get("loaded", False):
             new_devices = result.get("new_devices", [])
             if new_devices:
-                return f"Loaded instrument with URI '{uri}' on track {track_index}. New devices: {', '.join(new_devices)}"
+                return f"Loaded instrument with URI '{uri}' on {where}. New devices: {', '.join(new_devices)}"
             else:
                 devices = result.get("devices_after", [])
-                return f"Loaded instrument with URI '{uri}' on track {track_index}. Devices on track: {', '.join(devices)}"
+                return f"Loaded instrument with URI '{uri}' on {where}. Devices on track: {', '.join(devices)}"
         else:
             return f"Failed to load instrument with URI '{uri}'"
     except Exception as e:
