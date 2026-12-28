@@ -371,6 +371,11 @@ Once the config file has been set on Claude, and the remote script is running in
 - Run up to 32 commands in one call with `batch`: all checked before any runs, one result per item, one undo step
 - Read less: notes in a time or pitch range, a snapshot of only the tracks or sections you name
 - Edit the Arrangement: create a MIDI clip at a beat, add notes, move, trim, split and delete clips, without ever overwriting another clip
+- Write automation for mixer and device parameters, in Session clips and on the Arrangement timeline, at beats or clock times (`12:30`), in parameter units or as displayed (`-6 dB`), with straight, held or curved stretches
+- Build device chains: insert Live's own devices by name, duplicate and rename devices, add rack chains and macros, store and recall macro variations
+- Set device settings that are not parameters (Roar routing mode, Hybrid Reverb impulse response, EQ Eight mode and others) and feed a compressor's sidechain from another track
+- Set clip properties (loop points, markers, warp mode, gain, pitch), place an audio file on the timeline, replace a Simpler's sample, set track monitoring
+- Check which third-party plugins a build needs are installed before starting (`find_plugins`)
 - `get_changes`: what changed in the set since the last look, including edits made by hand in Live
 
 ### Example Commands

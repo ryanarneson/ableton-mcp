@@ -22,7 +22,13 @@ StructureAction = Literal[
     "duplicate_clip", "delete_track", "delete_scene", "delete_clip",
     "rename_track", "rename_scene", "rename_clip"]
 
-ArrangementClipAction = Literal["create", "add_notes", "move", "trim", "split", "delete"]
+ArrangementClipAction = Literal["create", "create_audio", "add_notes", "move", "trim", "split", "delete"]
+DeviceAction = Literal["insert", "duplicate", "rename"]
+RackAction = Literal["insert_chain", "add_macro", "remove_macro", "store_variation", "recall_variation",
+                     "delete_variation", "set_chain_selector"]
+Monitoring = Literal["in", "auto", "off"]
+MixerParameter = Literal["volume", "panning", "send"]
+BeatsOrClock = Union[float, str]
 
 # Shared parameter types. The description travels into each tool's schema.
 TrackIndex = Annotated[int, Field(description="Index within the chosen track_type list (0-based).")]
@@ -54,14 +60,72 @@ DESCRIPTIONS = {
     "get_rack": "Read a rack and its bounded nested chains/parameters.",
     "set_rack_chain": "Guarded rack chain controls: mute, solo, volume, panning. Give at least one.",
     "get_simpler": "Read supported Simpler controls. Other device classes are rejected.",
-    "edit_simpler": "Guarded Simpler control edit. Give at least one of voices, retrigger, playback_mode. Sample replacement/warp editing is deferred.",
+    "edit_simpler": "Guarded Simpler edit. Give at least one of voices, retrigger, playback_mode, sample_path. sample_path replaces the sample with a file on the machine running Live (absolute path in that machine's own form). Warp editing is deferred.",
+    "edit_device": (
+        "Add, copy or rename a device, chosen by action. insert: add one of Live's own devices by its name "
+        "(device_name such as 'Utility', 'Compressor', 'Audio Effect Rack', 'Hybrid Reverb') to the track, or to "
+        "the rack chain at chain_path, at index (default: the end); plugins and presets are loaded from the "
+        "browser instead (load_instrument_or_effect). duplicate: put a copy right after the device at "
+        "device_path. rename: give that device a name. The result has the device's new device_path and "
+        "target_id and the devices now beside it."),
+    "edit_rack": (
+        "Change a rack, chosen by action. insert_chain: add an empty chain at index (default: the end), "
+        "optionally named; fill it with edit_device insert and chain_path. add_macro and remove_macro change how "
+        "many macro knobs show (Live adds and removes them two at a time). store_variation saves the current macro values as a new macro variation; "
+        "recall_variation and delete_variation take variation_index (deleting is disabled by default in the "
+        "safety policy). Recalling changes only macros that are mapped to something, and variations have no "
+        "names in Live's API. set_chain_selector sets the chain selector to value (0..127). Macro knobs are "
+        "ordinary parameters: set them with set_device_parameter_value. Mapping a macro to a parameter is not "
+        "possible through Live's API. The result lists chains, macros and variation counts."),
+    "get_device_properties": (
+        "Read the settings of a device that are not automatable parameters, with their types and, for choices, "
+        "the list of options: for example Roar's routing_mode_index, Shifter's pitch_mode_index, Spectral "
+        "Resonator's modes, EQ Eight's global_mode, Hybrid Reverb's impulse response (ir_category_index, "
+        "ir_file_index), a rack's selected_variation_index, a plugin's selected_preset_index. What exists "
+        "depends on the device class and the Live version; many devices have none."),
+    "set_device_property": (
+        "Set one setting listed by get_device_properties. Give value (true/false, an integer or a number, "
+        "matching the property's type) or, for a choice, option with one of its option names. Read back and "
+        "restored if Live does not keep it. Some settings change others: choosing a Hybrid Reverb category "
+        "changes its file list."),
+    "get_device_routing": (
+        "Read a device's own audio input, which is how a compressor, gate or other device with a sidechain is "
+        "fed: the current source and tap point, the available ones, and whether the sidechain is switched on. "
+        "Devices without such an input are refused."),
+    "set_device_routing": (
+        "Feed a device's sidechain. input_type is the source (a track name, exactly as listed by "
+        "get_device_routing), input_channel the tap point on it (such as 'Post FX'), sidechain_on switches the "
+        "device's S/C On. Give any of the three; type and channel can be set together. Two tracks with the "
+        "same name cannot be told apart: rename one first."),
+    "get_clip_properties": (
+        "Read a Session or Arrangement clip's properties: name, colour, mute, loop on/off, loop points, start "
+        "and end markers, length, and for audio clips warp on/off and mode, gain, transposition and file path."),
+    "set_clip_properties": (
+        "Set properties of a clip. Any clip: name, color_index, muted. Session clips: looping, loop_start, "
+        "loop_end, start_marker, end_marker (beats inside the clip). Audio clips: warping, warp_mode, gain "
+        "(0..1 in Live's own scale; read gain_display), pitch_coarse (semitones), pitch_fine (cents). All given "
+        "values are checked first, written together, read back and restored on failure. On the Arrangement, "
+        "loop points and markers are refused because a longer clip would overwrite its neighbour: use "
+        "edit_arrangement_clip trim. For the same reason warp cannot be switched there, and an unwarped clip "
+        "(which gets longer when pitched down: an octave doubles it) is pitched down only if the longer clip "
+        "still fits before the next one."),
+    "find_plugins": (
+        "Check which third-party plugins are installed on the machine running Live, before building anything "
+        "that needs them. Give up to 64 names; each is reported found or not, with where it sits in the "
+        "browser and the uri to load it. A name matches only a plugin of the same name (case, spaces, hyphens "
+        "and file extension aside), not one that merely contains it. missing is filled only when the whole "
+        "plugin list was read (complete=true). A name that is not found comes with similar: installed plugins "
+        "whose name contains it or is contained in it, as a hint only (asking for 'FabFilter Pro-R' when "
+        "'FabFilter Pro-R 2' is installed). This cannot install or license a plugin."),
     "get_structure": "Read bounded tracks/scenes with stable target IDs. Read slot/clip identities using get_target_identity.",
     "edit_arrangement_clip": (
         "Edit clips on the Arrangement timeline of one regular track, chosen by action. All times are beats from "
         "the start of the song. Every action needs track_index and the track's target_id; every action except "
-        "create also needs clip_index and clip_id (the clip's target_id) from get_arrangement_clips. "
+        "create and create_audio also needs clip_index and clip_id (the clip's target_id) from get_arrangement_clips. "
         "create: a new empty, unlooped MIDI clip at start_time lasting length beats, optionally with name and "
-        "notes (note start_time counts from the clip's start). add_notes: add notes to an existing MIDI clip. "
+        "notes (note start_time counts from the clip's start). create_audio: place the audio file at file_path "
+        "(absolute, on the machine running Live) on an audio track at start_time, optionally with name; its "
+        "length is whatever Live makes of the file. add_notes: add notes to an existing MIDI clip. "
         "move: put the clip at start_time. trim: set start_time and/or end_time; what stays keeps its place in the "
         "song, and a start can be moved earlier only to reveal content cut before. split: cut in two at time. "
         "delete: remove the clip (disabled by default in the safety policy). "
@@ -71,7 +135,7 @@ DESCRIPTIONS = {
         "trim and split work on unlooped MIDI clips only; move and delete also work on audio clips."),
     "edit_structure": "Guarded structural edit, chosen by action. Track actions need track_index and target_id; scene actions need scene_index and scene_id; clip actions need the track fields plus clip_index and clip_id. duplicate_clip also needs destination_index and destination_slot_id for an empty slot. create_track and create_scene append only; create_track with kind return adds a return track (track_type return in the result). Deletion is disabled by default in the safety policy. No arbitrary LOM properties.",
     "get_track_routing": "Read current/available audio or MIDI routing names. Unsupported routes are reported explicitly.",
-    "set_track_routing": "Guarded routing edit using exact available names from get_track_routing. Change a type and its dependent channel in separate calls with a read in between; unsafe compound requests fail before any write.",
+    "set_track_routing": "Guarded routing edit using exact available names from get_track_routing. monitoring sets the track's monitor switch to in, auto or off. Change a type and its dependent channel in separate calls with a read in between; unsafe compound requests fail before any write.",
     "get_mixer_state": "Read one track/return/master mixer and its target_id. Pan and dB displays are separate; silence is JSON null plus silence=true.",
     "fire_scene": "Launch a scene, identified by scene_index and scene_id from get_structure. Launch follows Live's quantization, so the result is fire_requested, not proof that clips are playing yet.",
     "undo": "Undo the last step in Live's undo history. That history is shared: the last step may be an edit the user made by hand, not one made through these tools, and Live does not say which. Fails when there is nothing to undo. Re-read anything you rely on afterwards; target IDs of undone objects go stale.",
@@ -90,6 +154,26 @@ DESCRIPTIONS = {
         "batch are a single undo step in Live. Results are the raw command results, not the formatted text some "
         "tools return. Not available in a batch: batch, undo, redo, search_browser, check_arrangement_sync, "
         "load_drum_kit, and the audio recording and analysis tools."),
+    "write_automation": (
+        "Write breakpoint automation for one parameter of a regular track: a mixer control (mixer_parameter volume, "
+        "panning or send with send_index) or a device parameter (device_path with parameter_index, as in "
+        "get_device_chain). location session writes the envelope of the Session clip in clip_index, with times in "
+        "beats from the clip's start. location arrangement writes onto the timeline at song positions. A time is "
+        "beats (a number) or a clock string 'm:ss', 'm:ss.5' or 'h:mm:ss', converted at the current tempo. Each "
+        "point is {time, value} in parameter units, or {time, display_value} as the control shows it ('-6 dB', "
+        "'440 Hz'). Live draws straight lines between points; a point's optional curve (hold, sqrt, squared, log) "
+        "shapes the stretch to the next point using curve_points straight pieces, and two points at one time make "
+        "a jump. Writing replaces that parameter's automation between the first and last point and leaves the "
+        "rest. Arrangement writes need one empty Session slot on the track for a moment, put back any clips they "
+        "cross, and return the playhead. Return and master tracks cannot be automated this way (they have no "
+        "clips). action clear removes a Session clip's envelope and counts as deletion; Arrangement automation "
+        "cannot be removed, only written over."),
+    "get_automation": (
+        "Read automation for one parameter (named as in write_automation). location session returns the "
+        "envelope's points of the Session clip in clip_index, or its values at times. location arrangement needs "
+        "times (up to 32): Live cannot list timeline automation, so each time is read by moving the playhead "
+        "there while stopped and putting it back. Times are beats or clock strings. automated says whether the "
+        "parameter has timeline automation at all."),
     "set_track_mixer": "Guarded mixer edit. Give volume (parameter units) or volume_db, not both. Every field is preflighted; failures report rollback status.",
 }
 
@@ -100,9 +184,41 @@ BATCH_COMMAND_FOR_TOOL = {
     "duplicate_to_arrangement": "duplicate_session_clip_to_arrangement",
     "get_remote_script_info": "get_script_info",
 }
+# Commands that name a file Live itself opens, and the field that holds it.
+FILE_PATH_FIELDS = {"create_audio_clip": "path", "edit_arrangement_clip": "file_path", "edit_simpler": "sample_path"}
+
+
+def live_path(path: Any) -> Any:
+    """Refuse a path that cannot be right on the machine running Live (a WSL path, say)."""
+    if isinstance(path, str):
+        from .server import _check_path_for_live_machine
+        try:
+            _check_path_for_live_machine(path)
+        except ValueError as error:
+            raise ToolError(str(error)) from error
+    return path
+
+
 # Tools that are several commands, or that never talk to Live.
 NOT_ONE_LIVE_COMMAND = frozenset((
     "load_drum_kit", "record_audio", "analyze_audio", "analyze_audio_file", "preview_midi_transform"))
+
+
+def beats_from_clock(text: str, tempo: float) -> float:
+    """'m:ss', 'm:ss.fff' or 'h:mm:ss' as beats at tempo (which must not change along the way)."""
+    parts = text.strip().split(":")
+    try:
+        if not 2 <= len(parts) <= 3 or any(not part for part in parts):
+            raise ValueError
+        whole = [int(part) for part in parts[:-1]]
+        seconds = float(parts[-1])
+        if any(value < 0 for value in whole) or not 0 <= seconds < 60 or (len(whole) == 2 and whole[1] >= 60):
+            raise ValueError
+    except ValueError:
+        raise ToolError(f"'{text}' is not a time: use beats as a number, or a clock string such as "
+                        "'12:30', '12:30.5' or '1:02:30'; nothing was sent.") from None
+    total = seconds + 60 * whole[-1] + (3600 * whole[0] if len(whole) == 2 else 0)
+    return total * tempo / 60.0
 
 
 def _forbid_unknown_arguments(mcp, name: str) -> None:
@@ -212,14 +328,11 @@ def register_tools(mcp, get_connection):
             if command in NOT_ONE_LIVE_COMMAND:
                 raise ToolError(f"Item {index}: {command} is not a single Live command and cannot run in a batch; "
                                 "nothing was sent.")
-            if command == "create_audio_clip" and isinstance(item.get("params"), dict):
-                from .server import _check_path_for_live_machine
-                path = item["params"].get("path")
-                if isinstance(path, str):
-                    try:
-                        _check_path_for_live_machine(path)
-                    except ValueError as error:
-                        raise ToolError(f"Item {index}: {error}") from error
+            if command in FILE_PATH_FIELDS and isinstance(item.get("params"), dict):
+                try:
+                    live_path(item["params"].get(FILE_PATH_FIELDS[command]))
+                except ToolError as error:
+                    raise ToolError(f"Item {index}: {error}") from error
             if command in BATCH_COMMAND_FOR_TOOL:
                 item = dict(item, command=BATCH_COMMAND_FOR_TOOL[command])
             prepared.append(item)
@@ -358,13 +471,152 @@ def register_tools(mcp, get_connection):
         voices: Annotated[Optional[int], Field(description="1..32.")] = None,
         retrigger: Optional[bool] = None,
         playback_mode: Annotated[Optional[int], Field(description="0 = Classic, 1 = One-Shot, 2 = Slicing.")] = None,
+        sample_path: Annotated[Optional[str], Field(description="Absolute path of the new sample on the machine running Live.")] = None,
         track_type: TrackKind = "track",
         expected_class: ExpectedClass = None,
     ) -> str:
         return await send(
             "edit_simpler", track_index=track_index, track_type=track_type, target_id=target_id,
             device_path=device_path, device_id=device_id, voices=voices, retrigger=retrigger,
-            playback_mode=playback_mode, expected_class=expected_class)
+            playback_mode=playback_mode, sample_path=live_path(sample_path), expected_class=expected_class)
+
+    # ── building device chains ───────────────────────────────────────────────
+    @tool
+    async def edit_device(
+        action: DeviceAction,
+        track_index: TrackIndex,
+        target_id: TargetId,
+        device_name: Annotated[Optional[str], Field(description="insert: the name of one of Live's own devices, e.g. 'Utility'.")] = None,
+        chain_path: Annotated[Optional[list[int]], Field(description=(
+            "insert: the rack chain to insert into, as alternating device and chain indices ([0, 1] is chain 1 "
+            "of rack 0). Leave out to insert on the track itself."))] = None,
+        index: Annotated[Optional[int], Field(description="insert: position among the devices there (default: the end).")] = None,
+        device_path: Annotated[Optional[list[int]], Field(description="duplicate and rename: path to the device, as in get_device_chain.")] = None,
+        device_id: Annotated[Optional[str], Field(description="duplicate and rename: that device's target_id.")] = None,
+        name: Annotated[Optional[str], Field(description="rename: the new name, at most 256 characters.")] = None,
+        track_type: TrackKind = "track",
+        expected_track_name: ExpectedTrackName = None,
+        expected_class: ExpectedClass = None,
+    ) -> str:
+        return await send(
+            "edit_device", action=action, track_index=track_index,
+            track_type=None if track_type == "track" else track_type, target_id=target_id, device_name=device_name,
+            chain_path=chain_path, index=index, device_path=device_path, device_id=device_id, name=name,
+            expected_track_name=expected_track_name, expected_class=expected_class)
+
+    @tool
+    async def edit_rack(
+        action: RackAction,
+        track_index: TrackIndex,
+        target_id: TargetId,
+        device_path: DevicePath,
+        device_id: DeviceId,
+        index: Annotated[Optional[int], Field(description="insert_chain: position among the chains (default: the end).")] = None,
+        name: Annotated[Optional[str], Field(description="insert_chain: the new chain's name.")] = None,
+        variation_index: Annotated[Optional[int], Field(description="recall_variation and delete_variation: which variation (0-based).")] = None,
+        value: Annotated[Optional[float], Field(description="set_chain_selector: 0..127.")] = None,
+        track_type: TrackKind = "track",
+        expected_track_name: ExpectedTrackName = None,
+        expected_class: ExpectedClass = None,
+    ) -> str:
+        return await send(
+            "edit_rack", action=action, track_index=track_index,
+            track_type=None if track_type == "track" else track_type, target_id=target_id, device_path=device_path,
+            device_id=device_id, index=index, name=name, variation_index=variation_index, value=value,
+            expected_track_name=expected_track_name, expected_class=expected_class)
+
+    @tool
+    async def get_device_properties(device_path: DevicePath, track_index: TrackIndex = 0, track_type: TrackKind = "track") -> str:
+        return await send("get_device_properties", track_index=track_index,
+                          track_type=None if track_type == "track" else track_type, device_path=device_path)
+
+    @tool
+    async def set_device_property(
+        track_index: TrackIndex,
+        target_id: TargetId,
+        device_path: DevicePath,
+        device_id: DeviceId,
+        property: Annotated[str, Field(description="A property name from get_device_properties.")],
+        value: Annotated[Optional[Union[bool, int, float, str]], Field(description="The new value, of the property's type. Not with option.")] = None,
+        option: Annotated[Optional[str], Field(description="For a choice: one of its option names. Not with value.")] = None,
+        track_type: TrackKind = "track",
+        expected_track_name: ExpectedTrackName = None,
+        expected_class: ExpectedClass = None,
+    ) -> str:
+        return await send(
+            "set_device_property", track_index=track_index, track_type=None if track_type == "track" else track_type,
+            target_id=target_id, device_path=device_path, device_id=device_id, property=property, value=value,
+            option=option, expected_track_name=expected_track_name, expected_class=expected_class)
+
+    @tool
+    async def get_device_routing(device_path: DevicePath, track_index: TrackIndex = 0, track_type: TrackKind = "track") -> str:
+        return await send("get_device_routing", track_index=track_index,
+                          track_type=None if track_type == "track" else track_type, device_path=device_path)
+
+    @tool
+    async def set_device_routing(
+        track_index: TrackIndex,
+        target_id: TargetId,
+        device_path: DevicePath,
+        device_id: DeviceId,
+        input_type: Annotated[Optional[str], Field(description="The source, exactly as in available_input_types.")] = None,
+        input_channel: Annotated[Optional[str], Field(description="The tap point, exactly as in that source's available_input_channels.")] = None,
+        sidechain_on: Annotated[Optional[bool], Field(description="Switch the device's S/C On.")] = None,
+        track_type: TrackKind = "track",
+        expected_track_name: ExpectedTrackName = None,
+        expected_class: ExpectedClass = None,
+    ) -> str:
+        return await send(
+            "set_device_routing", track_index=track_index, track_type=None if track_type == "track" else track_type,
+            target_id=target_id, device_path=device_path, device_id=device_id, input_type=input_type,
+            input_channel=input_channel, sidechain_on=sidechain_on, expected_track_name=expected_track_name,
+            expected_class=expected_class)
+
+    @tool
+    async def find_plugins(
+        names: Annotated[list[str], Field(min_length=1, max_length=64, description="Plugin names as they show in Live's browser, e.g. 'Vital'.")],
+    ) -> str:
+        return await send("find_plugins", names=names)
+
+    # ── clip properties ──────────────────────────────────────────────────────
+    @tool
+    async def get_clip_properties(
+        track_index: RegularTrackIndex,
+        location: ClipLocation,
+        clip_index: Annotated[int, Field(description="Session slot index, or index into the track's arrangement clips.")],
+    ) -> str:
+        return await send("get_clip_properties", track_index=track_index, location=location, clip_index=clip_index)
+
+    @tool
+    async def set_clip_properties(
+        track_index: RegularTrackIndex,
+        target_id: TargetId,
+        location: ClipLocation,
+        clip_index: Annotated[int, Field(description="Session slot index, or index into the track's arrangement clips.")],
+        clip_id: Annotated[Optional[str], Field(description="Optional check: the clip's target_id.")] = None,
+        name: Optional[str] = None,
+        color_index: Annotated[Optional[int], Field(description="Index into Live's colour palette, 0..69.")] = None,
+        muted: Optional[bool] = None,
+        looping: Annotated[Optional[bool], Field(description="Session clips only.")] = None,
+        loop_start: Annotated[Optional[float], Field(description="Beats inside the clip. Session clips only.")] = None,
+        loop_end: Annotated[Optional[float], Field(description="Beats inside the clip. Session clips only.")] = None,
+        start_marker: Annotated[Optional[float], Field(description="Beats inside the clip. Session clips only.")] = None,
+        end_marker: Annotated[Optional[float], Field(description="Beats inside the clip. Session clips only.")] = None,
+        warping: Annotated[Optional[bool], Field(description="Audio clips only.")] = None,
+        warp_mode: Annotated[Optional[int], Field(description=(
+            "Audio clips only: 0 Beats, 1 Tones, 2 Texture, 3 Re-Pitch, 4 Complex, 6 Complex Pro "
+            "(one of the clip's available_warp_modes)."))] = None,
+        gain: Annotated[Optional[float], Field(description="Audio clips only: 0..1 in Live's own scale.")] = None,
+        pitch_coarse: Annotated[Optional[int], Field(description="Audio clips only: semitones, -48..48.")] = None,
+        pitch_fine: Annotated[Optional[float], Field(description="Audio clips only: cents, -50..50.")] = None,
+        expected_track_name: ExpectedTrackName = None,
+    ) -> str:
+        return await send(
+            "set_clip_properties", track_index=track_index, target_id=target_id, location=location,
+            clip_index=clip_index, clip_id=clip_id, name=name, color_index=color_index, muted=muted,
+            looping=looping, loop_start=loop_start, loop_end=loop_end, start_marker=start_marker,
+            end_marker=end_marker, warping=warping, warp_mode=warp_mode, gain=gain, pitch_coarse=pitch_coarse,
+            pitch_fine=pitch_fine, expected_track_name=expected_track_name)
 
     @tool
     async def delete_device(
@@ -431,7 +683,8 @@ def register_tools(mcp, get_connection):
         end_time: Annotated[Optional[float], Field(description="trim: the song beat where the clip should end.")] = None,
         length: Annotated[Optional[float], Field(description="create: length in beats.")] = None,
         time: Annotated[Optional[float], Field(description="split: the song beat to cut at, inside the clip.")] = None,
-        name: Annotated[Optional[str], Field(description="create: clip name, at most 256 characters.")] = None,
+        name: Annotated[Optional[str], Field(description="create and create_audio: clip name, at most 256 characters.")] = None,
+        file_path: Annotated[Optional[str], Field(description="create_audio: absolute path of the audio file on the machine running Live.")] = None,
         notes: Annotated[Optional[list[dict[str, Any]]], Field(description=(
             "create and add_notes: notes as for add_notes_to_clip. Each needs pitch; start_time (beats from the "
             "clip's start), duration, velocity, mute, probability, velocity_deviation, release_velocity are optional."))] = None,
@@ -440,7 +693,71 @@ def register_tools(mcp, get_connection):
         return await send(
             "edit_arrangement_clip", action=action, track_index=track_index, target_id=target_id,
             clip_index=clip_index, clip_id=clip_id, start_time=start_time, end_time=end_time, length=length,
-            time=time, name=name, notes=notes, expected_track_name=expected_track_name)
+            time=time, name=name, file_path=live_path(file_path), notes=notes, expected_track_name=expected_track_name)
+
+    # ── automation ───────────────────────────────────────────────────────────
+    async def in_beats(times: list[Any]) -> list[Any]:
+        """Replace clock strings by beats; anything else is left for the script to check."""
+        if not any(isinstance(value, str) for value in times):
+            return [float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else value
+                    for value in times]
+        tempo = json.loads(await send("get_transport")).get("tempo")
+        if not isinstance(tempo, (int, float)) or tempo <= 0:
+            raise ToolError("Could not read the tempo needed to convert clock times; nothing was written.")
+        return [beats_from_clock(value, tempo) if isinstance(value, str)
+                else float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else value
+                for value in times]
+
+    @tool
+    async def write_automation(
+        track_index: RegularTrackIndex,
+        target_id: TargetId,
+        location: ClipLocation,
+        points: Annotated[Optional[list[dict[str, Any]]], Field(description=(
+            "1 to 512 points in time order: {\"time\": beats or clock string, \"value\": parameter units} or "
+            "{\"time\": ..., \"display_value\": \"-6 dB\"}, with optional \"curve\": linear (default), hold, sqrt, "
+            "squared or log for the stretch to the next point. The arrangement needs at least two times."))] = None,
+        mixer_parameter: Annotated[Optional[MixerParameter], Field(description="A mixer control of the track. Not with parameter_index.")] = None,
+        send_index: Annotated[Optional[int], Field(description="Which send, with mixer_parameter 'send'.")] = None,
+        device_path: Annotated[Optional[list[int]], Field(description="Device holding the parameter, as in get_device_chain. With parameter_index.")] = None,
+        device_id: Annotated[Optional[str], Field(description="Optional check: that device's target_id.")] = None,
+        parameter_index: Annotated[Optional[int], Field(description="Index into the device's parameters.")] = None,
+        parameter_id: Annotated[Optional[str], Field(description="Optional check: that parameter's parameter_id.")] = None,
+        clip_index: Annotated[Optional[int], Field(description="location session: the Session slot holding the clip.")] = None,
+        clip_id: Annotated[Optional[str], Field(description="Optional check: that clip's target_id.")] = None,
+        curve_points: Annotated[Optional[int], Field(description="Straight pieces per curved stretch, 2..64 (default 16).")] = None,
+        action: Annotated[Optional[Literal["write", "clear"]], Field(description="clear removes the Session clip's envelope for the parameter (default write).")] = None,
+        expected_track_name: ExpectedTrackName = None,
+    ) -> str:
+        if points is not None:
+            times = await in_beats([point.get("time") if isinstance(point, dict) else None for point in points])
+            points = [dict(point, time=time) if isinstance(point, dict) else point for point, time in zip(points, times)]
+        return await send(
+            "write_automation", track_index=track_index, target_id=target_id, location=location, points=points,
+            mixer_parameter=mixer_parameter, send_index=send_index, device_path=device_path, device_id=device_id,
+            parameter_index=parameter_index, parameter_id=parameter_id, clip_index=clip_index, clip_id=clip_id,
+            curve_points=curve_points, action=action, expected_track_name=expected_track_name)
+
+    @tool
+    async def get_automation(
+        track_index: TrackIndex,
+        location: ClipLocation,
+        mixer_parameter: Annotated[Optional[MixerParameter], Field(description="A mixer control of the track. Not with parameter_index.")] = None,
+        send_index: Annotated[Optional[int], Field(description="Which send, with mixer_parameter 'send'.")] = None,
+        device_path: Annotated[Optional[list[int]], Field(description="Device holding the parameter, as in get_device_chain. With parameter_index.")] = None,
+        parameter_index: Annotated[Optional[int], Field(description="Index into the device's parameters.")] = None,
+        clip_index: Annotated[Optional[int], Field(description="location session: the Session slot holding the clip.")] = None,
+        times: Annotated[Optional[list[BeatsOrClock]], Field(description=(
+            "Beats or clock strings to read at. Required for the arrangement (at most 32); optional for a "
+            "Session clip (at most 256; default: the envelope's own points)."))] = None,
+        track_type: TrackKind = "track",
+    ) -> str:
+        if times is not None:
+            times = await in_beats(list(times))
+        return await send(
+            "get_automation", track_index=track_index, track_type=None if track_type == "track" else track_type,
+            location=location, mixer_parameter=mixer_parameter, send_index=send_index, device_path=device_path,
+            parameter_index=parameter_index, clip_index=clip_index, times=times)
 
     # ── routing and mixer ────────────────────────────────────────────────────
     @tool
@@ -455,13 +772,14 @@ def register_tools(mcp, get_connection):
         input_channel: Annotated[Optional[str], Field(description="Exact name from the available input channels.")] = None,
         output_type: Annotated[Optional[str], Field(description="Exact name from the available output types.")] = None,
         output_channel: Annotated[Optional[str], Field(description="Exact name from the available output channels.")] = None,
+        monitoring: Annotated[Optional[Monitoring], Field(description="The track's monitor switch.")] = None,
         track_type: TrackKind = "track",
         expected_track_name: ExpectedTrackName = None,
     ) -> str:
         return await send(
             "set_track_routing", track_index=track_index, track_type=track_type, target_id=target_id,
             input_type=input_type, input_channel=input_channel, output_type=output_type,
-            output_channel=output_channel, expected_track_name=expected_track_name)
+            output_channel=output_channel, monitoring=monitoring, expected_track_name=expected_track_name)
 
     @tool
     async def set_track_color(
