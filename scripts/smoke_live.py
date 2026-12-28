@@ -82,11 +82,34 @@ class Smoke:
                 raise RuntimeError("no target_id for the master track")
             return ""
 
+        def batch_of_reads():
+            result = self.send("batch", {"operations": [
+                {"command": "get_transport", "params": {}},
+                {"command": "get_target_identity", "params": {"track_index": 0, "track_type": "master"}}]})
+            if not result.get("ok") or result.get("completed") != 2:
+                raise RuntimeError(f"batch stopped at item {result.get('failed_index')}: {result.get('results')}")
+            return "2 reads in one call"
+
+        def scoped_snapshot():
+            result = self.send("get_session_snapshot", {
+                "include_notes": False, "include_params": False, "sections": ["scenes"]})
+            if "scenes" not in result or "tracks" in result or "session" in result:
+                raise RuntimeError(f"asked for scenes only, got {sorted(result)}")
+            return f"{len(result['scenes'])} scenes, nothing else"
+
+        def change_cursor():
+            result = self.send("get_changes", {})
+            self.cursor = result["cursor"]
+            return f"cursor {self.cursor}"
+
         self.check("Remote Script version matches", script_version)
         self.check("session info", session)
         self.check("tracks overview", overview)
         self.check("transport", transport)
         self.check("target identity", identity)
+        self.check("batch of two reads", batch_of_reads)
+        self.check("snapshot narrowed to one section", scoped_snapshot)
+        self.check("change feed cursor", change_cursor)
 
     # ── through the MCP tool layer ───────────────────────────────────────────
     def tool_layer_checks(self):
@@ -139,6 +162,23 @@ class Smoke:
                 raise RuntimeError(f"sent {sent}, Live kept {got}")
             return f"{len(kept)} notes read back"
 
+        def ranged_notes():
+            # Only the middle scratch note starts in beats [1, 2).
+            notes = self.send("get_notes", {
+                "track_index": created["track_index"], "location": "session", "clip_index": 0,
+                "from_time": 1.0, "time_span": 1.0})["notes"]
+            if [n["start_time"] for n in notes] != [1.0]:
+                raise RuntimeError(f"asked for beats 1-2, got notes at {[n['start_time'] for n in notes]}")
+            return "1 of 3 notes"
+
+        def changes():
+            result = self.send("get_changes", {"since": self.cursor})
+            events = result.get("events") or []
+            if not events:
+                raise RuntimeError("the writes above left nothing in the change feed")
+            kinds = sorted({event["type"] for event in events})
+            return f"{len(events)} events since cursor {self.cursor}: {', '.join(kinds)}"
+
         def colour():
             wanted = 13
             record = self.send("set_track_color", {
@@ -163,7 +203,10 @@ class Smoke:
         if self.check("create scratch MIDI track with a clip", create) is None:
             return
         self.check("write notes and read them back", notes_round_trip)
+        self.check("read only the notes in beats 1-2", ranged_notes)
         self.check("set the scratch track's colour", colour)
+        if getattr(self, "cursor", None) is not None:
+            self.check("change feed saw the writes", changes)
         self.check("clean up", cleanup)
 
 

@@ -366,6 +366,9 @@ Once the config file has been set on Claude, and the remote script is running in
 - Launch scenes, undo and redo, capture MIDI
 - Load effects on return tracks and the master, reorder and delete devices
 - Create return tracks and set track colours
+- Run up to 32 commands in one call with `batch`: all checked before any runs, one result per item, one undo step
+- Read less: notes in a time or pitch range, a snapshot of only the tracks or sections you name
+- `get_changes`: what changed in the set since the last look, including edits made by hand in Live
 
 ### Example Commands
 

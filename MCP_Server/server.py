@@ -202,7 +202,7 @@ class AbletonConnection:
         # than the default modifying-command budget (e.g. importing/decoding a
         # large audio file). Give them a wider socket timeout so we don't time
         # out before the Remote Script's own queue does.
-        long_running_commands = {"create_audio_clip": 65.0}
+        long_running_commands = {"create_audio_clip": 65.0, "batch": 65.0}
         
         try:
             logger.info(f"Sending command: {command_type} with params: {params}")
@@ -412,7 +412,7 @@ def get_session_info(ctx: Context) -> str:
     try:
         ableton = get_ableton_connection()
         result = ableton.send_command("get_session_info")
-        return json.dumps(result, indent=2)
+        return json.dumps(result, separators=(",", ":"))
     except Exception as e:
         logger.error(f"Error getting session info from Ableton: {str(e)}")
         return f"Error getting session info: {str(e)}"
@@ -433,7 +433,7 @@ def get_remote_script_info(ctx: Context) -> str:
         info = handshake(ableton.send_command)
         cached = dict(get_cached_script_info() or info)
         cached["expected_version"] = EXPECTED_REMOTE_SCRIPT_VERSION
-        return json.dumps(cached, indent=2)
+        return json.dumps(cached, separators=(",", ":"))
     except Exception as e:
         logger.error(f"Error getting remote script info: {str(e)}")
         return f"Error getting remote script info: {str(e)}"
@@ -457,7 +457,7 @@ def get_track_info(ctx: Context, track_index: int) -> str:
     try:
         ableton = get_ableton_connection()
         result = ableton.send_command("get_track_info", {"track_index": track_index})
-        return json.dumps(result, indent=2)
+        return json.dumps(result, separators=(",", ":"))
     except Exception as e:
         logger.error(f"Error getting track info from Ableton: {str(e)}")
         return f"Error getting track info: {str(e)}"
@@ -500,7 +500,7 @@ def get_clip_notes(
             "get_clip_notes",
             {"track_index": track_index, "clip_index": clip_index},
         )
-        return json.dumps(result, indent=2)
+        return json.dumps(result, separators=(",", ":"))
     except Exception as e:
         logger.error(f"Error getting clip notes: {str(e)}")
         return f"Error getting clip notes: {str(e)}"
@@ -526,7 +526,7 @@ def get_device_parameters(
             "get_device_parameters",
             {"track_index": track_index, "device_index": device_index},
         )
-        return json.dumps(result, indent=2)
+        return json.dumps(result, separators=(",", ":"))
     except Exception as e:
         logger.error(f"Error getting device parameters: {str(e)}")
         return f"Error getting device parameters: {str(e)}"
@@ -537,16 +537,24 @@ def get_session_snapshot(
     ctx: Context,
     include_notes: bool = True,
     include_params: bool = True,
+    track_indices: List[int] = None,
+    sections: List[Literal["session", "tracks", "scenes", "return_tracks", "master_track", "cue_points"]] = None,
 ) -> str:
     """
-    Capture a full project state snapshot.
+    Capture a project state snapshot: everything, or only the part you need.
 
-    Includes session metadata, every track (mixer, devices, session clips,
-    arrangement clips), optional MIDI notes, and optional device parameters.
+    A full snapshot of a real set is very large. Narrow it whenever you can:
+    track_indices for the tracks you are working on, sections for the parts
+    you want, and include_notes / include_params set to false unless you need
+    them.
 
     Parameters:
     - include_notes: Include MIDI note arrays in clips (default True)
     - include_params: Include device parameter values (default True)
+    - track_indices: Only these regular tracks (default: all). Each keeps its
+      real index in the result.
+    - sections: Only these top-level parts (default: all): session, tracks,
+      scenes, return_tracks, master_track, cue_points.
     """
     try:
         from .script_handshake import require_capability
@@ -555,14 +563,21 @@ def get_session_snapshot(
         if missing:
             return missing
         ableton = get_ableton_connection()
-        result = ableton.send_command(
-            "get_session_snapshot",
-            {
-                "include_notes": include_notes,
-                "include_params": include_params,
-            },
-        )
-        return json.dumps(result, indent=2)
+        params = {"include_notes": include_notes, "include_params": include_params}
+        if track_indices is not None or sections is not None:
+            from .script_handshake import get_cached_script_info
+            info = get_cached_script_info() or {}
+            if not info.get("snapshot_scope"):
+                # An older script would ignore the scope and return the whole set.
+                raise RuntimeError(
+                    f"The loaded Remote Script (version {info.get('script_version')!r}) cannot narrow a "
+                    "snapshot, so nothing was sent. Run `ableton-mcp-install-script` and restart Ableton Live.")
+            if track_indices is not None:
+                params["track_indices"] = track_indices
+            if sections is not None:
+                params["sections"] = sections
+        result = ableton.send_command("get_session_snapshot", params)
+        return json.dumps(result, separators=(",", ":"))
     except Exception as e:
         logger.error(f"Error getting session snapshot: {str(e)}")
         return f"Error getting session snapshot: {str(e)}"
@@ -1080,7 +1095,7 @@ def get_browser_items_at_path(ctx: Context, path: str) -> str:
             return (f"Error: {error}\n"
                    f"Available browser categories: {', '.join(available_cats)}")
         
-        return json.dumps(result, indent=2)
+        return json.dumps(result, separators=(",", ":"))
     except Exception as e:
         error_msg = str(e)
         if "Browser is not available" in error_msg:
@@ -1210,7 +1225,7 @@ def get_arrangement_clips(ctx: Context, track_index: int) -> str:
     try:
         ableton = get_ableton_connection()
         result = ableton.send_command("get_arrangement_clips", {"track_index": track_index})
-        return json.dumps(result, indent=2)
+        return json.dumps(result, separators=(",", ":"))
     except Exception as e:
         logger.error(f"Error getting arrangement clips: {str(e)}")
         return f"Error getting arrangement clips: {str(e)}"
@@ -1372,7 +1387,7 @@ async def analyze_audio(ctx: Context, path: str) -> str:
       are read, up to 120 seconds long)
     """
     try:
-        return json.dumps(await asyncio.to_thread(audio.analyze, path), indent=2, allow_nan=False)
+        return json.dumps(await asyncio.to_thread(audio.analyze, path), separators=(",", ":"), allow_nan=False)
     except Exception as e:
         logger.error(f"Error analyzing audio: {str(e)}")
         return f"Error analyzing audio: {str(e)}"

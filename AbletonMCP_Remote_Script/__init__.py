@@ -49,7 +49,7 @@ EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.10.1"
+SCRIPT_VERSION = "1.11.1"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -142,7 +142,19 @@ INTEGRATION_COMMANDS = {
     "move_device": ("_cmd_move_device", True),
     "set_track_color": ("_cmd_set_track_color", True),
     "capture_midi": ("_cmd_capture_midi", True),
+
+    # Not mutating in itself: each item is checked against the policy, and the
+    # batch opens an undo step only when one of its items writes.
+    "batch": ("_cmd_batch", False),
+    "get_changes": ("_cmd_get_changes", False),
 }
+CHANGE_ECHO_WINDOW = 0.5
+SNAPSHOT_SECTIONS = ("session", "tracks", "scenes", "return_tracks", "master_track", "cue_points")
+BATCH_MAX_OPERATIONS = 32
+BATCH_ITEMS_PER_TICK = 8
+# undo/redo act on Live's history rather than on the batch; the two searches
+# run in the background across many ticks.
+BATCH_EXCLUDED = frozenset(("batch", "undo", "redo", "search_browser", "check_arrangement_sync"))
 TRACK_TYPES = ("track", "return", "master")
 DEVICE_SELECTOR_FIELDS = frozenset(("track_index", "track_type", "target_id", "expected_track_name",
                                     "device_path", "device_index", "device_id", "expected_class"))
@@ -155,6 +167,11 @@ MAX_COMMANDS_PER_TICK = 8
 COMMAND_TIMEOUT = 10.0
 LONG_COMMAND_TIMEOUT = 60.0
 _command_clock = getattr(time, "monotonic", time.time)
+
+
+def command_timeout(command):
+    kind = command.get("type") if isinstance(command, dict) else None
+    return LONG_COMMAND_TIMEOUT if kind in ("create_audio_clip", "batch") else COMMAND_TIMEOUT
 
 
 # Focused mutation primitives informed by PR #119; no generic setter command.
@@ -892,6 +909,8 @@ class AbletonMCP(ControlSurface):
             except Exception as error:
                 self._log_command_error("Deferred cancellation cleanup failed", error)
             return True
+        writing = bool(getattr(operation, "exclusive", False))
+        self._writing = getattr(self, "_writing", 0) + writing
         try:
             result = operation.poll()
             if result is _WAIT_FOR_TICK:
@@ -906,6 +925,10 @@ class AbletonMCP(ControlSurface):
                 response["error"]["details"]["cleanup_error"] = str(cleanup_error)
                 response["error"]["details"]["rollback_complete"] = False
             request.complete(response)
+        finally:
+            self._writing -= writing
+            if writing:
+                self._write_ended = _command_clock()
         return True
 
     def _drain_commands(self):
@@ -981,8 +1004,7 @@ class AbletonMCP(ControlSurface):
             return {"status": "error", "message": "Command handoff requires a socket worker"}
         if not isinstance(command, dict):
             return {"status": "error", "message": "Command must be an object"}
-        timeout = LONG_COMMAND_TIMEOUT if command.get("type") == "create_audio_clip" else COMMAND_TIMEOUT
-        request = _CommandRequest(command, _command_clock() + timeout, client)
+        request = _CommandRequest(command, _command_clock() + command_timeout(command), client)
         with self._command_lock:
             if self._command_stopped:
                 return {"status": "error", "message": "Remote Script disconnected"}
@@ -1047,15 +1069,27 @@ class AbletonMCP(ControlSurface):
         return command_type in SCRIPT_CAPABILITIES and not (
             command_type.startswith("get_") or command_type in ("inspect_rack", "drain_passive_events"))
 
+    def _command_mutates(self, command):
+        """Like _is_mutating_command, but a batch mutates when any item does."""
+        command_type = command.get("type") if isinstance(command, dict) else None
+        if command_type != "batch":
+            return self._is_mutating_command(command_type)
+        params = command.get("params")
+        operations = params.get("operations") if isinstance(params, dict) else None
+        return isinstance(operations, list) and any(
+            isinstance(item, dict) and self._is_mutating_command(item.get("command")) for item in operations)
+
     def _execute_command(self, command):
         command_type = command.get("type") if isinstance(command, dict) else None
         begin = end = None
-        if self._is_mutating_command(command_type) and command_type not in ("undo", "redo"):
+        mutating = self._command_mutates(command)
+        if mutating and command_type not in ("undo", "redo"):
             song = getattr(self, "_song", None)
             begin = getattr(song, "begin_undo_step", None)
             end = getattr(song, "end_undo_step", None)
         opened = False
         deferred = False
+        self._writing = getattr(self, "_writing", 0) + bool(mutating)
         try:
             self._check_safety(command_type)
             if callable(begin) and callable(end):
@@ -1064,7 +1098,7 @@ class AbletonMCP(ControlSurface):
             response = self._execute_command_body(command)
             operation = response.get("result") if response.get("status") == "success" else None
             if isinstance(operation, DeferredOperation):
-                operation.exclusive = self._is_mutating_command(command_type)
+                operation.exclusive = mutating
                 operation.end_undo = end if opened else None
                 deferred = True
                 return operation
@@ -1072,6 +1106,9 @@ class AbletonMCP(ControlSurface):
         except Exception as error:
             return self._command_error_response(command_type, error)
         finally:
+            self._writing -= bool(mutating)
+            if mutating:
+                self._write_ended = _command_clock()
             if opened and not deferred:
                 try:
                     end()
@@ -1241,6 +1278,8 @@ class AbletonMCP(ControlSurface):
                 response["result"] = self._get_session_snapshot(
                     include_notes=include_notes,
                     include_params=include_params,
+                    track_indices=params.get("track_indices"),
+                    sections=params.get("sections"),
                 )
             elif command_type == "drain_passive_events":
                 response["result"] = self._drain_passive_events()
@@ -1275,6 +1314,7 @@ class AbletonMCP(ControlSurface):
             "load_track_types": list(TRACK_TYPES),
             "platform": sys.platform,
             "remote_auth": REMOTE_AUTH,
+            "snapshot_scope": True,
         }
     
     def _safe_song_property(self, attr, cast, default):
@@ -1601,11 +1641,42 @@ class AbletonMCP(ControlSurface):
             if hasattr(note, field): result[field] = getattr(note, field)
         return result
 
+    def _note_scope(self, params):
+        """None for a whole-clip read; else the validated pitch and time range."""
+        if not any(key in params for key in ("from_time", "time_span", "from_pitch", "pitch_span")):
+            return None
+        from_pitch = params.get("from_pitch", 0)
+        if isinstance(from_pitch, bool) or not isinstance(from_pitch, int) or not 0 <= from_pitch <= 127:
+            raise ValueError("from_pitch must be an integer 0..127")
+        pitch_span = params.get("pitch_span", 128 - from_pitch)
+        if isinstance(pitch_span, bool) or not isinstance(pitch_span, int) or not 1 <= pitch_span <= 128 - from_pitch:
+            raise ValueError("pitch_span must be an integer of at least 1 that stays within pitch 127")
+        scope = {"from_pitch": from_pitch, "pitch_span": pitch_span, "from_time": None, "time_span": None}
+        if "from_time" in params:
+            scope["from_time"] = finite_number(params["from_time"], "from_time", -1e6, 1e6)
+        if "time_span" in params:
+            scope["time_span"] = finite_number(params["time_span"], "time_span", 0, 2e6)
+            if scope["time_span"] <= 0:
+                raise ValueError("time_span must be greater than 0")
+        return scope
+
     def _cmd_get_notes(self, params):
+        scope = self._note_scope(params)
         clip = self._addressed_clip(params)
-        notes = self._bounded_native_notes(clip)
-        return self._target_record(clip, location=params["location"], clip_index=params["clip_index"],
-                                  notes=[self._native_note_dict(n) for n in notes], count=len(notes))
+        if scope is None:
+            notes = self._bounded_native_notes(clip)
+        else:
+            method = getattr(clip, "get_notes_extended", None)
+            if not callable(method): raise ValueError("Ranged note reads are unsupported on this host")
+            start = -1e6 if scope["from_time"] is None else scope["from_time"]
+            span = 2e6 if scope["time_span"] is None else scope["time_span"]
+            notes = method(scope["from_pitch"], scope["pitch_span"], start, span)
+            if len(notes) > 10000: raise ValueError("Range exceeds 10000-note limit")
+        record = self._target_record(clip, location=params["location"], clip_index=params["clip_index"],
+                                     notes=[self._native_note_dict(n) for n in notes], count=len(notes))
+        if scope is not None:
+            record["scope"] = scope
+        return record
 
     def _cmd_modify_notes(self, params):
         edits = params.get("notes")
@@ -1968,6 +2039,138 @@ class AbletonMCP(ControlSurface):
             return result
         return DeferredOperation(step, max_ticks=20)
 
+    def _safety_category(self, command, params):
+        """The policy category when it depends on the parameters; else None."""
+        action = params.get("action") if command == "edit_structure" else None
+        if not isinstance(action, str):
+            return None
+        return ("delete" if action.startswith("delete_") else
+                "structure" if action.startswith(("create_", "duplicate_")) else "edit")
+
+    def _check_batch_references(self, value, index):
+        """A parameter written {"from": n, "field": "a.b"} takes its value from item n's result."""
+        if isinstance(value, list):
+            for entry in value:
+                self._check_batch_references(entry, index)
+        elif isinstance(value, dict):
+            if set(value) == {"from", "field"}:
+                source, field = value["from"], value["field"]
+                if isinstance(source, bool) or not isinstance(source, int) or not 0 <= source < index:
+                    raise ValueError("Batch item %d: a reference must name an earlier item" % index)
+                if not isinstance(field, str) or not field:
+                    raise ValueError("Batch item %d: a reference needs a field such as target_id" % index)
+            else:
+                for entry in value.values():
+                    self._check_batch_references(entry, index)
+
+    def _resolve_batch_references(self, value, results):
+        if isinstance(value, list):
+            return [self._resolve_batch_references(entry, results) for entry in value]
+        if not isinstance(value, dict):
+            return value
+        if set(value) != {"from", "field"}:
+            return dict((key, self._resolve_batch_references(entry, results)) for key, entry in value.items())
+        found = results[value["from"]]["result"]
+        for part in value["field"].split("."):
+            if isinstance(found, dict) and part in found:
+                found = found[part]
+            elif isinstance(found, list) and part.isdigit() and int(part) < len(found):
+                found = found[int(part)]
+            else:
+                raise CommandFailure("reference_not_found", "The result of item %d has no %s" % (value["from"], value["field"]))
+        return found
+
+    def _cmd_batch(self, params):
+        if set(params) - {"operations"}:
+            raise ValueError("Unknown batch field")
+        operations = params.get("operations")
+        if not isinstance(operations, list) or not 1 <= len(operations) <= BATCH_MAX_OPERATIONS:
+            raise ValueError("operations must be a list of 1..%d items" % BATCH_MAX_OPERATIONS)
+        # Everything that can be checked without running a command is checked
+        # for every item before the first one runs.
+        for index, item in enumerate(operations):
+            if (not isinstance(item, dict) or set(item) != {"command", "params"}
+                    or not isinstance(item["command"], str) or not isinstance(item["params"], dict)):
+                raise ValueError("Batch item %d must be an object with exactly command and params" % index)
+            command = item["command"]
+            if command in BATCH_EXCLUDED:
+                raise ValueError("Batch item %d: %s cannot run inside a batch" % (index, command))
+            if command not in SCRIPT_CAPABILITIES:
+                raise ValueError("Batch item %d: unknown command %s" % (index, command))
+            self._check_batch_references(item["params"], index)
+            try:
+                self._check_safety(command, category=self._safety_category(command, item["params"]))
+            except CommandFailure as refusal:
+                raise CommandFailure(refusal.code, "Batch item %d (%s): %s; nothing was run" % (index, command, refusal))
+        results = []
+        state = {"pending": None}
+
+        def fail(index, code, message, details=None):
+            results.append({"index": index, "command": operations[index]["command"], "status": "error",
+                            "error": {"code": code, "message": message, "details": details or {}}})
+            for later in range(index + 1, len(operations)):
+                results.append({"index": later, "command": operations[later]["command"], "status": "skipped"})
+
+        def fail_with(index, error):
+            report = self._command_error_response(operations[index]["command"], error)
+            fail(index, report["error"]["code"], report["message"], report["error"]["details"])
+
+        def summary():
+            completed = sum(1 for item in results if item["status"] == "ok")
+            return {"ok": completed == len(operations), "completed": completed,
+                    "failed_index": next((item["index"] for item in results if item["status"] == "error"), None),
+                    "results": results}
+
+        def step():
+            for _ in range(BATCH_ITEMS_PER_TICK):
+                index = len(results)
+                pending = state["pending"]
+                if pending is not None:
+                    try:
+                        value = pending.poll()
+                    except Exception as error:
+                        state["pending"] = None
+                        fail_with(index, error)
+                        try:
+                            pending.close(failed=True)
+                        except Exception as cleanup_error:
+                            results[index]["error"]["details"].update(
+                                cleanup_error=str(cleanup_error), rollback_complete=False)
+                        return summary()
+                    if value is _WAIT_FOR_TICK:
+                        return _WAIT_FOR_TICK
+                    state["pending"] = None
+                    pending.close()
+                    results.append({"index": index, "command": operations[index]["command"], "status": "ok", "result": value})
+                    continue
+                if index >= len(operations):
+                    return summary()
+                command = operations[index]["command"]
+                try:
+                    resolved = self._resolve_batch_references(operations[index]["params"], results)
+                except Exception as error:
+                    fail_with(index, error)
+                    return summary()
+                response = self._execute_command_body({"type": command, "params": resolved})
+                if response.get("status") != "success":
+                    error = response.get("error") or {}
+                    fail(index, error.get("code", "execution_failed"), response.get("message", ""), error.get("details"))
+                    return summary()
+                value = response["result"]
+                if isinstance(value, DeferredOperation):
+                    # Its first look at Live belongs to a later tick, as when run alone.
+                    state["pending"] = value
+                    return _WAIT_FOR_TICK
+                results.append({"index": index, "command": command, "status": "ok", "result": value})
+            return summary() if len(results) >= len(operations) and state["pending"] is None else _WAIT_FOR_TICK
+
+        def cleanup(failed):
+            pending, state["pending"] = state["pending"], None
+            if pending is not None:
+                pending.close(failed=True)
+
+        return DeferredOperation(step, cleanup, max_ticks=64 * len(operations) + 8)
+
     def _cmd_get_structure(self, params):
         limit = strict_index(params.get("limit", 128), "limit")
         if not 1 <= limit <= 128:
@@ -2018,7 +2221,7 @@ class AbletonMCP(ControlSurface):
             raise ValueError("Unsupported structural action")
         if set(params) - {"action", "track_index", "track_type", "target_id", "expected_track_name", "scene_index", "scene_id", "clip_index", "clip_id", "destination_index", "destination_slot_id", "kind", "name", "clip_length"}:
             raise ValueError("Unknown structural field")
-        self._check_safety("edit_structure", category="delete" if action.startswith("delete_") else "structure" if action.startswith(("create_", "duplicate_")) else "edit")
+        self._check_safety("edit_structure", category=self._safety_category("edit_structure", params))
         name = params.get("name")
         if name is not None and (not isinstance(name, str) or len(name) > 256):
             raise ValueError("name must be a string of at most 256 characters")
@@ -3428,18 +3631,56 @@ class AbletonMCP(ControlSurface):
             "track_index": track_index,
             "clip_index": clip_index,
             "detail": detail if detail is not None else {},
+            # A hint, not proof. Live reports a command's own edit shortly
+            # after the command returns, so the window is by time; an edit the
+            # user makes in that same moment is marked too.
+            "near_command": (getattr(self, "_writing", 0) > 0 or
+                             _command_clock() - getattr(self, "_write_ended", float("-inf")) <= CHANGE_ECHO_WINDOW),
         }
         with self._passive_lock:
-            self._passive_events.append(evt)
-            if len(self._passive_events) > self._passive_max:
-                self._passive_events = self._passive_events[-self._passive_max:]
+            self._passive_seq = evt["seq"] = getattr(self, "_passive_seq", 0) + 1
+            events = self._passive_events
+            same = ("type", "track_index", "clip_index", "near_command")
+            if events and all(events[-1][key] == evt[key] for key in same):
+                # A dragged fader fires on every step; keep where it ended up.
+                events[-1] = evt
+                return
+            events.append(evt)
+            if len(events) > self._passive_max:
+                self._passive_floor = events[-self._passive_max - 1]["seq"]
+                self._passive_events = events[-self._passive_max:]
 
     def _drain_passive_events(self):
         """Return and clear the passive event queue (called by MCP poller)."""
         with self._passive_lock:
             events = list(self._passive_events)
             self._passive_events = []
+            if events:
+                self._passive_floor = events[-1]["seq"]
         return {"events": events, "count": len(events)}
+
+    def _cmd_get_changes(self, params):
+        """Events after the caller's cursor, without removing them."""
+        if set(params) - {"since", "limit"}:
+            raise ValueError("Unknown get_changes field")
+        limit = params.get("limit", 200)
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 500:
+            raise ValueError("limit must be an integer 1..500")
+        with self._passive_lock:
+            newest = getattr(self, "_passive_seq", 0)
+            floor = getattr(self, "_passive_floor", 0)
+            events = list(self._passive_events)
+        if "since" not in params:
+            return {"baseline": True, "events": [], "cursor": newest, "dropped": False, "more": False}
+        since = params["since"]
+        if isinstance(since, bool) or not isinstance(since, int) or since < 0:
+            raise ValueError("since must be a cursor returned by get_changes")
+        if since > newest:
+            raise CommandFailure("stale_cursor", "That cursor is from another Live session; call get_changes without since to start again")
+        fresh = [event for event in events if event["seq"] > since]
+        page = fresh[:limit]
+        return {"baseline": False, "events": page, "cursor": page[-1]["seq"] if page else max(since, floor),
+                "dropped": since < floor, "more": len(fresh) > len(page)}
 
     def _safe_add_listener(self, obj, add_name, callback):
         try:
@@ -4185,12 +4426,37 @@ class AbletonMCP(ControlSurface):
             self.log_message("Error getting device parameters: " + str(e))
             raise
 
-    def _get_session_snapshot(self, include_notes=True, include_params=True):
-        """Full v2 project state dump for trajectory dataset recording."""
+    def _snapshot_scope(self, track_indices, sections):
+        """(tracks to include or None for all, sections to include, echo or None)."""
+        echo = {}
+        chosen = set(SNAPSHOT_SECTIONS)
+        if sections is not None:
+            if (not isinstance(sections, list) or not sections
+                    or any(not isinstance(s, str) or s not in SNAPSHOT_SECTIONS for s in sections)):
+                raise ValueError("sections must be a non-empty list from: " + ", ".join(SNAPSHOT_SECTIONS))
+            chosen = set(sections)
+            echo["sections"] = sorted(chosen)
+        wanted = None
+        if track_indices is not None:
+            count = len(self._song.tracks)
+            if not isinstance(track_indices, list) or not track_indices or len(set(
+                    strict_index(index, "track_indices", count) for index in track_indices)) != len(track_indices):
+                raise ValueError("track_indices must be a non-empty list of distinct track indices")
+            if "tracks" not in chosen:
+                raise ValueError("track_indices needs the tracks section")
+            wanted = set(track_indices)
+            echo["track_indices"] = sorted(wanted)
+        return wanted, chosen, echo or None
+
+    def _get_session_snapshot(self, include_notes=True, include_params=True, track_indices=None, sections=None):
+        """Project state dump: all of it, or only the chosen tracks and sections."""
+        wanted, chosen, echo = self._snapshot_scope(track_indices, sections)
         try:
-            session = self._get_session_info()
+            session = self._get_session_info() if "session" in chosen else None
             tracks = []
-            for track_index, track in enumerate(self._song.tracks):
+            for track_index, track in enumerate(self._song.tracks if "tracks" in chosen else ()):
+                if wanted is not None and track_index not in wanted:
+                    continue
                 clip_slots = []
                 for slot_index, slot in enumerate(track.clip_slots):
                     clip_info = None
@@ -4243,21 +4509,23 @@ class AbletonMCP(ControlSurface):
                 })
                 tracks[-1].update(self._output_meters(track))
 
-            return {
-                "schema": "ableton_mcp_snapshot_v2",
-                "session": session,
-                "tracks": tracks,
-                "scenes": self._serialize_scenes(),
-                "return_tracks": self._serialize_return_tracks(
-                    include_params=include_params
-                ),
-                "master_track": self._serialize_master_track(
-                    include_params=include_params
-                ),
-                "cue_points": self._serialize_cue_points(),
-                "include_notes": bool(include_notes),
-                "include_params": bool(include_params),
-            }
+            result = {"schema": "ableton_mcp_snapshot_v2"}
+            builders = (
+                ("session", lambda: session),
+                ("tracks", lambda: tracks),
+                ("scenes", self._serialize_scenes),
+                ("return_tracks", lambda: self._serialize_return_tracks(include_params=include_params)),
+                ("master_track", lambda: self._serialize_master_track(include_params=include_params)),
+                ("cue_points", self._serialize_cue_points),
+            )
+            for name, build in builders:
+                if name in chosen:
+                    result[name] = build()
+            result["include_notes"] = bool(include_notes)
+            result["include_params"] = bool(include_params)
+            if echo:
+                result["scope"] = echo
+            return result
         except Exception as e:
             self.log_message("Error getting session snapshot: " + str(e))
             raise
