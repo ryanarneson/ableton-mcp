@@ -22,7 +22,6 @@ Live reads the Windows home, not the WSL one.
 from __future__ import annotations
 
 import argparse
-import getpass
 import json
 import os
 import secrets
@@ -67,6 +66,29 @@ def _read_json(path: Path):
         raise ValueError(f"{path} exists but cannot be read ({error}); fix or delete it first") from error
 
 
+def check_secret(host: str, port: int, secret: str) -> str:
+    """Ask the Live at host whether it accepts the secret.
+
+    Returns "accepted", "rejected", "unreachable" (nothing answered, so nothing
+    is known), or a sentence describing any other refusal.
+    """
+    from .server import AbletonAuthError, AbletonConnection
+
+    connection = AbletonConnection(host, port, secret=secret)
+    try:
+        return "accepted" if connection.connect() else "unreachable"
+    except AbletonAuthError as error:
+        return "rejected" if error.reason == "rejected" else str(error)
+    finally:
+        connection.disconnect()
+
+
+def _secret(value: str) -> str:
+    if len(value) < MIN_SECRET_LENGTH:
+        raise argparse.ArgumentTypeError(f"a secret needs at least {MIN_SECRET_LENGTH} characters")
+    return value
+
+
 def enable(args) -> int:
     path = Path(args.config) if args.config else remote_config_path()
     try:
@@ -74,21 +96,24 @@ def enable(args) -> int:
     except ValueError as error:
         print(error, file=sys.stderr)
         return 1
-    secret = None
-    if isinstance(existing, dict) and not args.new_secret:
+    secret = args.secret
+    if secret is None and isinstance(existing, dict) and not args.new_secret:
         kept = existing.get("secret")
         if isinstance(kept, str) and len(kept) >= MIN_SECRET_LENGTH:
             secret = kept
     reused = secret is not None
-    secret = secret or secrets.token_urlsafe(32)
+    # A 4-digit PIN: the two machines share no clipboard, so it is typed by hand.
+    secret = secret or "%04d" % secrets.randbelow(10000)
     _write_private(path, {"listen": args.listen, "allow_clients": args.allow, "secret": secret})
     print(f"Wrote {path}")
     print(f"  listening on {args.listen}:{DEFAULT_PORT}, accepting {', '.join(args.allow)}")
-    print(f"  secret {'kept' if reused else 'created'}: {secret}")
-    print("Now restart Live (the listen address is read when the Remote Script loads),")
-    print("allow inbound TCP 9877 in this machine's firewall, and on the Claude machine run:")
-    print(f"  ableton-mcp-remote add-target <name> --host <this machine's IP> --secret {secret}")
-    print("Commands are authenticated on connect but not encrypted: use this on a network you trust.")
+    print(f"  secret {'kept' if reused else 'set' if args.secret else 'created'}: {secret}")
+    print("If the listen address is new or changed, restart Live (it is read when the Remote Script")
+    print("loads) and allow inbound TCP 9877 in this machine's firewall. Then on the Claude machine run:")
+    print("  ableton-mcp-remote add-target <name> --host <this machine's IP>")
+    print(f"and type {secret} when it asks for the secret.")
+    print("The allowlist is the main barrier; a short secret can be guessed, and commands are not")
+    print("encrypted. Use this on a network you trust.")
     return 0
 
 
@@ -111,8 +136,8 @@ def add_target(args) -> int:
     except (ValueError, TargetError) as error:
         print(f"{error}\nNot changing {path}.", file=sys.stderr)
         return 1
-    secret = args.secret or getpass.getpass("Secret printed by `ableton-mcp-remote enable` on the Live machine: ")
-    entry = {"host": args.host, "port": args.port, "secret": secret.strip()}
+    secret = args.secret or input("Secret shown by `ableton-mcp-remote enable` on the Live machine: ").strip()
+    entry = {"host": args.host, "port": args.port, "secret": secret}
     content = existing or {"targets": {}}
     content["targets"][args.name] = entry
     try:
@@ -120,8 +145,21 @@ def add_target(args) -> int:
     except TargetError as error:
         print(error, file=sys.stderr)
         return 1
+    answer = check_secret(args.host, args.port, secret)
+    if answer == "rejected":
+        print(f"Live at {args.host}:{args.port} rejected that secret. Check it against the one shown on "
+              "the Live machine and run this again. Nothing was saved.", file=sys.stderr)
+        return 1
+    if answer not in ("accepted", "unreachable"):
+        print(f"{answer}\nNothing was saved.", file=sys.stderr)
+        return 1
     _write_private(path, content)
     print(f"Saved target {args.name!r} ({args.host}:{args.port}) in {path}")
+    if answer == "accepted":
+        print("Live accepted the secret.")
+    else:
+        print(f"The secret was not checked: nothing answered at {args.host}:{args.port}. Is Live running there "
+              "with remote mode on, and is the firewall open?")
     print(f"Set ABLETON_TARGET={args.name} in the MCP client's config to drive that Live; unset it for local.")
     return 0
 
@@ -166,7 +204,8 @@ def main(argv=None) -> int:
                     help="IPv4 address of a machine allowed to connect (repeatable)")
     on.add_argument("--listen", type=_ipv4, default="0.0.0.0", metavar="IP",
                     help="address Live listens on (default 0.0.0.0: every interface)")
-    on.add_argument("--new-secret", action="store_true", help="replace the secret instead of keeping it")
+    on.add_argument("--new-secret", action="store_true", help="replace the secret with a new 4-digit PIN")
+    on.add_argument("--secret", type=_secret, help="use this secret instead of a generated PIN")
     on.add_argument("--config", metavar="PATH", help="write this file instead of ~/.config/ableton-mcp/remote.json")
     on.set_defaults(run=enable)
 
@@ -178,7 +217,7 @@ def main(argv=None) -> int:
     add.add_argument("name")
     add.add_argument("--host", required=True)
     add.add_argument("--port", type=int, default=DEFAULT_PORT)
-    add.add_argument("--secret", help="omit to be asked, which keeps it out of the shell history")
+    add.add_argument("--secret", help="omit to be asked for it")
     add.set_defaults(run=add_target)
 
     show = commands.add_parser("status", help="show both files, without secrets")

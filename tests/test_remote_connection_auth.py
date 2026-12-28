@@ -48,11 +48,17 @@ def test_a_complete_config_is_accepted(rs):
     assert rs.validate_remote_config(dict(VALID)) == VALID
 
 
+def test_a_four_digit_pin_is_a_valid_secret_and_three_digits_are_not(rs):
+    assert rs.validate_remote_config(dict(VALID, secret="4827"))["secret"] == "4827"
+    with pytest.raises(ValueError):
+        rs.validate_remote_config(dict(VALID, secret="482"))
+
+
 @pytest.mark.parametrize("change", [
     {"listen": "example.com"}, {"listen": "0.0.0"}, {"listen": "256.0.0.1"}, {"listen": 0},
     {"allow_clients": []}, {"allow_clients": ALLOWED}, {"allow_clients": ["10.0.0.0/24"]},
     {"allow_clients": ["pc.local"]}, {"allow_clients": [ALLOWED, 7]},
-    {"secret": "short"}, {"secret": 12345678901234567890123456789012}, {"secret": ""},
+    {"secret": "abc"}, {"secret": 4827}, {"secret": ""},
     {"port": 9877},
 ])
 def test_a_malformed_config_is_rejected(rs, change):
@@ -78,7 +84,7 @@ def test_a_valid_config_sets_the_listen_address(rs, remote_config):
     assert rs.bind_address() == ("10.0.0.20", None)
 
 
-@pytest.mark.parametrize("broken", ["{not json", json.dumps(dict(VALID, secret="short")), json.dumps([])])
+@pytest.mark.parametrize("broken", ["{not json", json.dumps(dict(VALID, secret="abc")), json.dumps([])])
 def test_a_broken_config_falls_back_to_loopback_and_says_why(rs, remote_config, broken):
     remote_config(broken)
     host, problem = rs.bind_address()
@@ -120,7 +126,7 @@ def test_a_peer_off_the_allowlist_is_not_admitted(rs, remote_config):
 
 
 def test_a_broken_config_admits_no_remote_peer(rs, remote_config):
-    remote_config(dict(VALID, secret="short"))
+    remote_config(dict(VALID, secret="abc"))
     assert not rs.ConnectionGate(ALLOWED).admitted
 
 

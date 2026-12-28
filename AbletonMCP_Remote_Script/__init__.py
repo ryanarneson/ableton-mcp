@@ -36,7 +36,8 @@ DEFAULT_PORT = 9877
 # longer opens the port.
 HOST = "127.0.0.1"
 REMOTE_AUTH = "hmac-sha256"
-MIN_SECRET_LENGTH = 32
+# Short enough to read off one screen and type on another: a 4-digit PIN.
+MIN_SECRET_LENGTH = 4
 AUTH_TIMEOUT = 10.0          # seconds an unauthenticated remote peer may idle
 AUTH_FAILURE_DELAY = 1.0     # seconds before a failed proof is answered
 
@@ -48,7 +49,7 @@ EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.10.0"
+SCRIPT_VERSION = "1.10.1"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [

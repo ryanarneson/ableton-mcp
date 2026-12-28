@@ -96,7 +96,7 @@ On the machine that runs **Live**:
 uv run ableton-mcp-remote enable --allow <IP of the Claude machine>
 ```
 
-This writes `~/.config/ableton-mcp/remote.json` (listen address, allowlist of client IPs, a new shared secret) and prints the secret. Then restart Live and allow inbound TCP 9877 in that machine's firewall. `uv run ableton-mcp-remote disable` and a Live restart return it to local only.
+This writes `~/.config/ableton-mcp/remote.json` (listen address, allowlist of client IPs, a shared secret) and prints the secret: a 4-digit PIN, short because it has to be typed on the other machine. Pass `--secret "<your own>"` for a longer one. Then restart Live and allow inbound TCP 9877 in that machine's firewall. `uv run ableton-mcp-remote disable` and a Live restart return it to local only.
 
 - Live on Windows, command run in WSL: Live reads the Windows home, so add `--config /mnt/c/Users/<you>/.config/ableton-mcp/remote.json`.
 - Windows firewall, from an elevated PowerShell: `New-NetFirewallRule -DisplayName "AbletonMCP" -Direction Inbound -Protocol TCP -LocalPort 9877 -RemoteAddress <IP of the Claude machine> -Action Allow`.
@@ -107,9 +107,9 @@ On the machine that runs **Claude**:
 uv run ableton-mcp-remote add-target pc --host <IP of the Live machine>    # asks for the secret
 ```
 
-This stores the target in `~/.config/ableton-mcp/targets.json`. Set `ABLETON_TARGET=pc` in the MCP client's `env` to drive that Live; remove it to go back to the local one. `ABLETON_TARGET=pc uv run python scripts/smoke_live.py` checks the link, and `uv run ableton-mcp-remote status` shows both files without the secrets.
+It checks the secret with Live straight away and saves nothing if Live rejects it. This stores the target in `~/.config/ableton-mcp/targets.json`. Set `ABLETON_TARGET=pc` in the MCP client's `env` to drive that Live; remove it to go back to the local one. `ABLETON_TARGET=pc uv run python scripts/smoke_live.py` checks the link, and `uv run ableton-mcp-remote status` shows both files without the secrets.
 
-What the secret does and does not do: a remote client must be on the allowlist and prove it holds the secret before any command is accepted, and Live proves the same back. The secret is never sent, and a recorded exchange cannot be replayed. The commands that follow are **not encrypted or signed**, so use this on a network you trust; across anything else, keep Live local-only and use an SSH tunnel or VPN.
+What the secret does and does not do: a remote client must be on the allowlist and prove it holds the secret before any command is accepted, and Live proves the same back. The secret is never sent, and a recorded exchange cannot be replayed. The allowlist is the main barrier: a 4-digit PIN can be guessed by a program on an allowed machine (wrong guesses are slowed to one a second, not locked out) and worked out by anyone who can capture the traffic between the two machines. The commands that follow are **not encrypted or signed**. So use this on a network you trust; across anything else, keep Live local-only and use an SSH tunnel or VPN.
 
 File paths in remote mode: `create_audio_clip` takes a path on the Live machine, in that machine's form (`C:\...` or `/...`); `analyze_audio_file` takes a path on the Claude machine; `record_audio` refuses, because it records the Claude machine's audio, not Live's.
 

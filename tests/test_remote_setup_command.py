@@ -2,6 +2,7 @@
 on the Claude machine, so neither file has to be written by hand."""
 import json
 import os
+import re
 import stat
 
 import pytest
@@ -21,6 +22,19 @@ def paths(monkeypatch, tmp_path):
     return remote, target
 
 
+@pytest.fixture(autouse=True)
+def live_answer(monkeypatch):
+    """What the Live at the target says about a secret; unreachable unless a test sets it."""
+    answer = {"is": "unreachable", "asked": []}
+
+    def check(host, port, secret):
+        answer["asked"].append((host, port, secret))
+        return answer["is"]
+
+    monkeypatch.setattr(remote_setup, "check_secret", check)
+    return answer
+
+
 def run(*argv):
     return remote_setup.main(list(argv))
 
@@ -32,7 +46,27 @@ def test_enable_writes_a_config_the_remote_script_accepts(paths):
     assert run("enable", "--allow", "10.0.0.12", "--allow", "10.0.0.13") == 0
     config = _load_script_module().validate_remote_config(json.loads(remote.read_text()))
     assert config["listen"] == "0.0.0.0" and config["allow_clients"] == ["10.0.0.12", "10.0.0.13"]
-    assert len(config["secret"]) >= 32
+
+
+def test_the_generated_secret_is_a_four_digit_pin(paths):
+    """The two machines share no clipboard, so it has to be typed by hand."""
+    remote, _ = paths
+    seen = set()
+    for _ in range(40):
+        run("enable", "--allow", "10.0.0.12", "--new-secret")
+        secret = json.loads(remote.read_text())["secret"]
+        assert re.fullmatch(r"[0-9]{4}", secret), secret
+        seen.add(secret)
+    assert len(seen) > 20
+
+
+def test_enable_can_take_a_secret_of_the_users_own(paths):
+    remote, _ = paths
+    assert run("enable", "--allow", "10.0.0.12", "--secret", "a longer passphrase") == 0
+    assert json.loads(remote.read_text())["secret"] == "a longer passphrase"
+    with pytest.raises(SystemExit):
+        run("enable", "--allow", "10.0.0.12", "--secret", "123")
+    assert json.loads(remote.read_text())["secret"] == "a longer passphrase"
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
@@ -127,16 +161,55 @@ def test_add_target_keeps_the_other_targets(paths):
         "mac": {"host": "10.0.0.30", "port": 9900, "secret": "m" * 40}}}
 
 
-def test_add_target_asks_for_the_secret_when_it_is_not_on_the_command_line(paths, monkeypatch):
+def test_add_target_asks_for_the_secret_and_shows_it_as_it_is_typed(paths, monkeypatch):
+    """A hidden prompt makes a hand-typed code impossible to check."""
     _, target = paths
-    monkeypatch.setattr(remote_setup.getpass, "getpass", lambda prompt: SECRET)
+    monkeypatch.setattr("builtins.input", lambda prompt: SECRET)
     assert run("add-target", "pc", "--host", "10.0.0.20") == 0
     assert json.loads(target.read_text())["targets"]["pc"]["secret"] == SECRET
 
 
+def test_spaces_around_a_typed_pin_are_dropped(paths, monkeypatch):
+    _, target = paths
+    monkeypatch.setattr("builtins.input", lambda prompt: " 4827 ")
+    assert run("add-target", "pc", "--host", "10.0.0.20") == 0
+    assert json.loads(target.read_text())["targets"]["pc"]["secret"] == "4827"
+
+
+def test_add_target_checks_the_secret_with_live_straight_away(paths, live_answer, capsys):
+    live_answer["is"] = "accepted"
+    assert run("add-target", "pc", "--host", "10.0.0.20", "--port", "9900", "--secret", SECRET) == 0
+    assert live_answer["asked"] == [("10.0.0.20", 9900, SECRET)]
+    assert "accepted" in capsys.readouterr().out
+
+
+def test_any_other_refusal_from_live_is_shown_and_nothing_saved(paths, live_answer, capsys):
+    _, target = paths
+    answer = live_answer["is"] = "Live at 10.0.0.20 runs an older Remote Script"
+    assert run("add-target", "pc", "--host", "10.0.0.20", "--secret", SECRET) != 0
+    assert not target.exists()
+    assert answer in capsys.readouterr().err
+
+
+def test_a_secret_that_live_rejects_is_not_saved(paths, live_answer, capsys):
+    """A typo is caught here, not later as a failing tool call."""
+    _, target = paths
+    live_answer["is"] = "rejected"
+    assert run("add-target", "pc", "--host", "10.0.0.20", "--secret", SECRET) != 0
+    assert not target.exists()
+    assert "rejected" in capsys.readouterr().err
+
+
+def test_a_live_that_cannot_be_reached_still_gets_saved_with_a_warning(paths, capsys):
+    _, target = paths
+    assert run("add-target", "pc", "--host", "10.0.0.20", "--secret", SECRET) == 0
+    assert target.exists()
+    assert "not checked" in capsys.readouterr().out
+
+
 def test_a_secret_that_live_would_refuse_is_not_saved(paths):
     _, target = paths
-    assert run("add-target", "pc", "--host", "10.0.0.20", "--secret", "short") != 0
+    assert run("add-target", "pc", "--host", "10.0.0.20", "--secret", "123") != 0
     assert not target.exists()
 
 

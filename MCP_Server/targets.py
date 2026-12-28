@@ -19,7 +19,7 @@ from typing import Mapping, Optional
 
 DEFAULT_HOST = "localhost"
 DEFAULT_PORT = 9877
-MIN_SECRET_LENGTH = 32
+MIN_SECRET_LENGTH = 4
 
 
 class TargetError(ValueError):

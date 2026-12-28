@@ -96,7 +96,7 @@ def test_a_named_target_without_a_targets_file_is_an_error(targets_file, monkeyp
     {"targets": {"pc": dict(PC, host="")}}, {"targets": {"pc": dict(PC, host=7)}},
     {"targets": {"pc": dict(PC, port="9877")}}, {"targets": {"pc": dict(PC, port=0)}},
     {"targets": {"pc": dict(PC, port=70000)}}, {"targets": {"pc": dict(PC, port=True)}},
-    {"targets": {"pc": dict(PC, secret="short")}}, {"targets": {"pc": dict(PC, secret=None)}},
+    {"targets": {"pc": dict(PC, secret="123")}}, {"targets": {"pc": dict(PC, secret=None)}},
     {"targets": {"pc": dict(PC, password=SECRET)}},
 ])
 def test_a_malformed_targets_file_is_an_error_when_a_target_is_named(targets_file, monkeypatch, config):
@@ -219,6 +219,13 @@ def test_an_older_remote_script_is_named_as_the_problem(live_socket):
     live_socket(knows_hello=False)
     with pytest.raises(AbletonAuthError, match="ableton-mcp-install-script"):
         AbletonConnection("10.0.0.20", 9877, secret=SECRET).connect()
+
+
+def test_auth_failures_carry_a_reason_for_callers(live_socket):
+    live_socket(server_secret="a-different-secret-on-the-live-machine-00")
+    with pytest.raises(AbletonAuthError) as failure:
+        AbletonConnection("10.0.0.20", 9877, secret=SECRET).connect()
+    assert failure.value.reason == "rejected"
 
 
 def test_without_a_secret_nothing_extra_is_sent(live_socket):

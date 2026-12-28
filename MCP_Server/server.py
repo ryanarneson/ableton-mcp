@@ -34,7 +34,15 @@ class AbletonCommandError(Exception):
 
 
 class AbletonAuthError(Exception):
-    """The remote Live and this server could not prove the shared secret to each other."""
+    """The remote Live and this server could not prove the shared secret to each other.
+
+    reason: "rejected" (Live refused the secret), "outdated" (its Remote Script
+    has no authentication), or "unverified" (anything else).
+    """
+
+    def __init__(self, message, reason="unverified"):
+        super().__init__(message)
+        self.reason = reason
 
 
 def _auth_mac(secret: str, role: str, nonce: str, client_nonce: str) -> str:
@@ -98,7 +106,7 @@ class AbletonConnection:
         if hello.get("status") != "success":
             raise AbletonAuthError(
                 f"{where} runs a Remote Script without remote authentication ({hello.get('message')}). "
-                "Run `ableton-mcp-install-script` on that machine and restart Live.")
+                "Run `ableton-mcp-install-script` on that machine and restart Live.", "outdated")
         offer = hello.get("result") or {}
         nonce = offer.get("nonce")
         if offer.get("auth") != "hmac-sha256" or not isinstance(nonce, str) or not nonce:
@@ -112,7 +120,7 @@ class AbletonConnection:
         if reply.get("status") != "success":
             raise AbletonAuthError(
                 f"{where} rejected the secret for this target. It must match the secret in remote.json "
-                "on the Live machine.")
+                "on the Live machine.", "rejected")
         proof = (reply.get("result") or {}).get("mac")
         if not isinstance(proof, str) or not hmac.compare_digest(
                 _auth_mac(self.secret, "server", nonce, client_nonce), proof):
