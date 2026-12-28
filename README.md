@@ -107,7 +107,7 @@ On the machine that runs **Claude**:
 uv run ableton-mcp-remote add-target pc --host <IP of the Live machine>    # asks for the secret
 ```
 
-It checks the secret with Live straight away and saves nothing if Live rejects it. This stores the target in `~/.config/ableton-mcp/targets.json`. Set `ABLETON_TARGET=pc` in the MCP client's `env` to drive that Live; remove it to go back to the local one. `ABLETON_TARGET=pc uv run python scripts/smoke_live.py` checks the link, and `uv run ableton-mcp-remote status` shows both files without the secrets.
+It checks the secret with Live straight away and saves nothing if Live rejects it. This stores the target in `~/.config/ableton-mcp/targets.json`. Set `ABLETON_TARGET=pc` in the MCP client's `env` to drive that Live; remove it to go back to the local one. `uv run python scripts/smoke_live.py --target pc` checks the link (its first line names the Live it reached), and `uv run ableton-mcp-remote status` shows both files without the secrets.
 
 What the secret does and does not do: a remote client must be on the allowlist and prove it holds the secret before any command is accepted, and Live proves the same back. The secret is never sent, and a recorded exchange cannot be replayed. The allowlist is the main barrier: a 4-digit PIN can be guessed by a program on an allowed machine (wrong guesses are slowed to one a second, not locked out) and worked out by anyone who can capture the traffic between the two machines. The commands that follow are **not encrypted or signed**. So use this on a network you trust; across anything else, keep Live local-only and use an SSH tunnel or VPN.
 

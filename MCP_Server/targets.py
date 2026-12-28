@@ -11,6 +11,7 @@ Live machine; a Live reached over the network refuses clients without it.
 """
 from __future__ import annotations
 
+import difflib
 import json
 import os
 from dataclasses import dataclass, field
@@ -81,7 +82,24 @@ def read_targets(path: Path) -> dict[str, Target]:
         raise TargetError(f"{path} is not valid JSON: {error}") from error
 
 
+TARGET_VARIABLES = ("ABLETON_TARGET", "ABLETON_HOST", "ABLETON_PORT")
+
+
+def _refuse_misspelt_variables(environ: Mapping[str, str]) -> None:
+    """A typo such as ABELTON_TARGET would otherwise mean "local", silently,
+    and a write meant for the other machine would land in the set on this one."""
+    for name in environ:
+        if name in TARGET_VARIABLES or name.startswith("ABLETON_MCP_"):
+            continue
+        for known in TARGET_VARIABLES:
+            if difflib.SequenceMatcher(None, name.upper(), known).ratio() >= 0.85:
+                raise TargetError(
+                    f"environment variable {name} is set; did you mean {known}? "
+                    "Nothing was connected, so nothing was sent to the wrong Live.")
+
+
 def load_target(environ: Mapping[str, str] = os.environ) -> Target:
+    _refuse_misspelt_variables(environ)
     name = (environ.get("ABLETON_TARGET") or "").strip()
     if not name:
         try:

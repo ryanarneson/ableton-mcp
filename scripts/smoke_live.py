@@ -3,6 +3,7 @@
 
     uv run python scripts/smoke_live.py            # read-only checks
     uv run python scripts/smoke_live.py --write    # also create a scratch track
+    uv run python scripts/smoke_live.py --target pc    # the Live on another machine
 
 --write appends one MIDI track named "MCP smoke test", writes three notes into
 it, reads them back and sets the track's colour. It then tries to delete the track; deletion is off by
@@ -170,7 +171,11 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--write", action="store_true",
                         help="also create a scratch track and round-trip notes")
+    parser.add_argument("--target", metavar="NAME",
+                        help="check the Live named in targets.json (same as ABLETON_TARGET=NAME)")
     args = parser.parse_args(argv)
+    if args.target:
+        os.environ["ABLETON_TARGET"] = args.target
 
     logging.getLogger().setLevel(logging.WARNING)  # the server logs every command at INFO
     try:

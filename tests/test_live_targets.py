@@ -262,3 +262,18 @@ def test_an_unknown_target_reaches_the_caller_without_connecting(targets_file, m
     with pytest.raises(targets.TargetError, match="studio"):
         real_get_connection()
     assert sock.received == [] and not hasattr(sock, "address")
+
+
+@pytest.mark.parametrize("name", ["ABELTON_TARGET", "ABELTON_HOST", "ALBETON_TARGET", "ABLETON_TARGETS", "ABLETON_TAGRET"])
+def test_a_misspelt_variable_is_an_error_not_a_silent_fall_back_to_local(targets_file, monkeypatch, name):
+    """A typo once sent a --write run to the local set instead of the remote one."""
+    monkeypatch.setenv(name, "pc")
+    with pytest.raises(targets.TargetError, match=name):
+        targets.load_target()
+
+
+def test_the_real_variable_names_are_not_mistaken_for_typos(targets_file, monkeypatch):
+    for name, value in [("ABLETON_HOST", "10.0.0.7"), ("ABLETON_PORT", "9877"),
+                        ("ABLETON_MCP_SAFETY_CONFIG", "/x"), ("ABLETON_MCP_SKIP_SCRIPT_INSTALL", "1")]:
+        monkeypatch.setenv(name, value)
+    assert targets.load_target().host == "10.0.0.7"
