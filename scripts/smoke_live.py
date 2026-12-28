@@ -179,6 +179,17 @@ class Smoke:
             kinds = sorted({event["type"] for event in events})
             return f"{len(events)} events since cursor {self.cursor}: {', '.join(kinds)}"
 
+        def arrangement_clip():
+            address = {"track_index": created["track_index"], "target_id": created["target_id"]}
+            made = self.send("edit_arrangement_clip", dict(address, action="create", start_time=8.0, length=4.0))
+            self.send("edit_arrangement_clip", dict(
+                address, action="move", clip_index=made["clip_index"], clip_id=made["target_id"], start_time=16.0))
+            clips = self.send("get_arrangement_clips", {"track_index": created["track_index"]})["clips"]
+            spans = [(clip["start_time"], clip["end_time"]) for clip in clips]
+            if spans != [(16.0, 20.0)]:
+                raise RuntimeError(f"created at beats 8-12 and moved to 16, Live has {spans}")
+            return "created at beat 8, moved to 16"
+
         def colour():
             wanted = 13
             record = self.send("set_track_color", {
@@ -204,6 +215,7 @@ class Smoke:
             return
         self.check("write notes and read them back", notes_round_trip)
         self.check("read only the notes in beats 1-2", ranged_notes)
+        self.check("create and move an arrangement clip", arrangement_clip)
         self.check("set the scratch track's colour", colour)
         if getattr(self, "cursor", None) is not None:
             self.check("change feed saw the writes", changes)
