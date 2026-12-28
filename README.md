@@ -65,6 +65,8 @@ uv run --directory /path/to/ableton-mcp ableton-mcp-install-script
 
 Then restart Live and select **AbletonMCP** under **Settings → Link, Tempo & MIDI → Control Surface** (Input and Output: None). An existing script that differs is backed up to `__init__.py.bak` first.
 
+When updating a script that is already running (version 1.12.0 or later), add `--reload` and Live loads the new file without a restart. Use it to try a change; restart Live once for a clean start before relying on it.
+
 **4. Check it against Live**
 
 With Live running:
@@ -368,6 +370,7 @@ Once the config file has been set on Claude, and the remote script is running in
 - Create return tracks and set track colours
 - Run up to 32 commands in one call with `batch`: all checked before any runs, one result per item, one undo step
 - Read less: notes in a time or pitch range, a snapshot of only the tracks or sections you name
+- Edit the Arrangement: create a MIDI clip at a beat, add notes, move, trim, split and delete clips, without ever overwriting another clip
 - `get_changes`: what changed in the set since the last look, including edits made by hand in Live
 
 ### Example Commands

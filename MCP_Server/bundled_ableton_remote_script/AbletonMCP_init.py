@@ -49,7 +49,7 @@ EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.11.1"
+SCRIPT_VERSION = "1.12.0"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -147,14 +147,19 @@ INTEGRATION_COMMANDS = {
     # batch opens an undo step only when one of its items writes.
     "batch": ("_cmd_batch", False),
     "get_changes": ("_cmd_get_changes", False),
+    "edit_arrangement_clip": ("_cmd_edit_arrangement_clip", True),
+    "reload_script": ("_cmd_reload_script", False),
 }
+ARRANGEMENT_CLIP_ACTIONS = ("create", "add_notes", "move", "trim", "split", "delete")
+ARRANGEMENT_EPSILON = 1e-6
+MIN_ARRANGEMENT_CLIP_LENGTH = 1.0 / 128
 CHANGE_ECHO_WINDOW = 0.5
 SNAPSHOT_SECTIONS = ("session", "tracks", "scenes", "return_tracks", "master_track", "cue_points")
 BATCH_MAX_OPERATIONS = 32
 BATCH_ITEMS_PER_TICK = 8
 # undo/redo act on Live's history rather than on the batch; the two searches
 # run in the background across many ticks.
-BATCH_EXCLUDED = frozenset(("batch", "undo", "redo", "search_browser", "check_arrangement_sync"))
+BATCH_EXCLUDED = frozenset(("batch", "undo", "redo", "search_browser", "check_arrangement_sync", "reload_script"))
 TRACK_TYPES = ("track", "return", "master")
 DEVICE_SELECTOR_FIELDS = frozenset(("track_index", "track_type", "target_id", "expected_track_name",
                                     "device_path", "device_index", "device_id", "expected_class"))
@@ -2041,11 +2046,253 @@ class AbletonMCP(ControlSurface):
 
     def _safety_category(self, command, params):
         """The policy category when it depends on the parameters; else None."""
-        action = params.get("action") if command == "edit_structure" else None
+        action = params.get("action") if command in ("edit_structure", "edit_arrangement_clip") else None
         if not isinstance(action, str):
             return None
+        if command == "edit_arrangement_clip":
+            return "delete" if action == "delete" else "structure" if action == "create" else "edit"
         return ("delete" if action.startswith("delete_") else
                 "structure" if action.startswith(("create_", "duplicate_")) else "edit")
+
+    # ── Arrangement clips ────────────────────────────────────────────────────
+    # Seen on Live 12.4: start_time and end_time are read-only; an unlooped
+    # clip's length follows loop_start/loop_end; a clip placed over another
+    # overwrites it. So a clip is moved by copying it and deleting the
+    # original, by way of free space past the end of the track, and nothing
+    # here ever places a clip on top of another one.
+
+    def _arrangement_clips(self, track):
+        try:
+            return list(track.arrangement_clips)
+        except (AttributeError, RuntimeError):
+            raise ValueError("Arrangement clips are unsupported on this host")
+
+    def _arrangement_record(self, track, track_index, clip, **extra):
+        index = next((i for i, current in enumerate(self._arrangement_clips(track))
+                      if same_live_object(current, clip)), None)
+        if index is None:
+            raise CommandFailure("stale_target", "The clip is no longer on the track; read the arrangement clips again")
+        start, end = float(clip.start_time), float(clip.end_time)
+        return self._target_record(clip, track_index=track_index, clip_index=index, start_time=start, end_time=end,
+                                   length=end - start, looping=bool(getattr(clip, "looping", False)),
+                                   is_midi_clip=bool(getattr(clip, "is_midi_clip", False)), **extra)
+
+    def _arrangement_require_free(self, track, start, end, ignore=()):
+        blockers = [clip for clip in self._arrangement_clips(track)
+                    if not any(same_live_object(clip, own) for own in ignore)
+                    and clip.start_time < end - ARRANGEMENT_EPSILON and start < clip.end_time - ARRANGEMENT_EPSILON]
+        if blockers:
+            raise CommandFailure(
+                "would_overwrite",
+                "Beats %g to %g are not free on this track; Live would overwrite what is there. Move, trim or delete first: %s"
+                % (start, end, ", ".join("'%s' %g-%g" % (c.name, c.start_time, c.end_time) for c in blockers[:8])),
+                {"clips": [{"name": str(c.name), "start_time": float(c.start_time), "end_time": float(c.end_time)}
+                           for c in blockers[:32]]})
+
+    def _arrangement_copy(self, track, clip, start):
+        return self._create_owned(lambda: self._arrangement_clips(track),
+                                  lambda: track.duplicate_clip_to_arrangement(clip, float(start)), track.delete_clip)
+
+    def _arrangement_parking(self, track, beyond):
+        """A beat past everything on the track, where a temporary copy overwrites nothing."""
+        last = max([float(clip.end_time) for clip in self._arrangement_clips(track)] + [float(beyond)])
+        return float(math.ceil(last / 4.0) * 4 + 16)
+
+    def _arrangement_rebuild(self, track, clip, start, loop_start, loop_end):
+        """Replace clip by a copy at start that plays loop_start..loop_end of its content."""
+        parked = self._arrangement_copy(track, clip, self._arrangement_parking(track, start + loop_end - loop_start))
+        try:
+            self._set_loop_points(parked, loop_start, loop_end)
+        except Exception as error:
+            track.delete_clip(parked)
+            raise CommandFailure("mutation_failed", str(error), {"rollback_complete": True})
+        home = float(clip.start_time)
+        track.delete_clip(clip)
+        try:
+            placed = self._arrangement_copy(track, parked, start)
+        except Exception as error:
+            # The original is gone; the parked copy is all that is left of it.
+            raise CommandFailure(
+                "mutation_failed", "Could not place the clip at beat %g: %s. It was at beat %g and is now parked at beat %g; undo to put it back."
+                % (start, error, home, parked.start_time), {"rollback_complete": False, "parked_at": float(parked.start_time)})
+        track.delete_clip(parked)
+        return placed
+
+    def _set_loop_points(self, clip, loop_start, loop_end):
+        # Never let the start pass the end on the way.
+        if loop_end > clip.loop_start:
+            clip.loop_end = float(loop_end)
+            clip.loop_start = float(loop_start)
+        else:
+            clip.loop_start = float(loop_start)
+            clip.loop_end = float(loop_end)
+
+    def _add_note_specs(self, clip, specs):
+        try:
+            import Live
+            specs = tuple(Live.Clip.MidiNoteSpecification(**spec) for spec in specs)
+        except ImportError:
+            specs = tuple(specs)
+        clip.add_new_notes(specs)
+
+    def _cmd_edit_arrangement_clip(self, params):
+        # Seen on Live 12.4: copying a clip into the arrangement takes the
+        # playhead with it. Put it back, unless the song is playing.
+        return self._keeping_playhead(lambda: self._edit_arrangement_clip(params))
+
+    def _keeping_playhead(self, work):
+        song = self._song
+        playhead = None if getattr(song, "is_playing", False) else getattr(song, "current_song_time", None)
+        returning = getattr(self, "_playhead_return", None)
+        if (playhead is not None and returning is not None and abs(playhead - returning[1]) < 1e-3
+                and _command_clock() - returning[2] <= CHANGE_ECHO_WINDOW):
+            playhead = returning[0]
+        try:
+            return work()
+        finally:
+            if playhead is not None and not getattr(song, "is_playing", False):
+                moved_to = float(song.current_song_time)
+                song.current_song_time = float(playhead)
+                self._playhead_return = (float(playhead), moved_to, _command_clock())
+
+    def _edit_arrangement_clip(self, params):
+        action = params.get("action")
+        if action not in ARRANGEMENT_CLIP_ACTIONS:
+            raise ValueError("action must be one of: " + ", ".join(ARRANGEMENT_CLIP_ACTIONS))
+        allowed = {"create": {"start_time", "length", "name", "notes"}, "add_notes": {"notes"},
+                   "move": {"start_time"}, "trim": {"start_time", "end_time"}, "split": {"time"}, "delete": set()}[action]
+        if action != "create":
+            allowed = allowed | {"clip_index", "clip_id"}
+        unknown = set(params) - allowed - {"action", "track_index", "target_id", "expected_track_name"}
+        if unknown:
+            raise ValueError("%s does not take: %s" % (action, ", ".join(sorted(unknown))))
+        self._check_safety("edit_arrangement_clip", category=self._safety_category("edit_arrangement_clip", params))
+        track, kind, track_index = self._resolve_track(params, True)
+        if kind != "track":
+            raise ValueError("Arrangement clips require a regular track")
+        record = lambda clip, **extra: self._arrangement_record(track, track_index, clip, **extra)
+        invalid = lambda message: CommandFailure("invalid_range", message)
+        specs = normalize_note_specs(params["notes"]) if "notes" in params else None
+
+        if action == "create":
+            start = finite_number(params.get("start_time"), "start_time", 0, 1e7)
+            length = finite_number(params.get("length"), "length", MIN_ARRANGEMENT_CLIP_LENGTH, 1e6)
+            name = params.get("name")
+            if name is not None and (not isinstance(name, str) or len(name) > 256):
+                raise ValueError("name must be a string of at most 256 characters")
+            if not getattr(track, "has_midi_input", False):
+                raise ValueError("Creating an arrangement clip needs a MIDI track")
+            self._arrangement_require_free(track, start, start + length)
+            clip = self._create_owned(lambda: self._arrangement_clips(track),
+                                      lambda: track.create_midi_clip(start, length), track.delete_clip)
+            try:
+                # Live makes it looped; unlooped, its length can be trimmed later.
+                clip.looping = False
+                if name is not None:
+                    clip.name = name
+                if specs:
+                    self._add_note_specs(clip, specs)
+                if abs(clip.start_time - start) > 1e-3 or abs(clip.end_time - start - length) > 1e-3:
+                    raise RuntimeError("Live placed the clip at %g-%g" % (clip.start_time, clip.end_time))
+            except Exception as error:
+                try:
+                    track.delete_clip(clip)
+                except Exception as cleanup_error:
+                    raise CommandFailure("create_failed", str(error), {"rollback_complete": False, "cleanup_error": str(cleanup_error)})
+                raise CommandFailure("create_failed", str(error), {"rollback_complete": True})
+            return record(clip, note_count=len(specs or ()))
+
+        clips = self._arrangement_clips(track)
+        clip = clips[strict_index(params.get("clip_index"), "clip_index", len(clips))]
+        self._check_identity(clip, params.get("clip_id"), True)
+        start, end = float(clip.start_time), float(clip.end_time)
+
+        if action == "delete":
+            track.delete_clip(clip)
+            if any(same_live_object(clip, current) for current in self._arrangement_clips(track)):
+                raise CommandFailure("delete_unverified", "Clip deletion not observed; do not automatically retry")
+            return {"deleted": True}
+
+        if action == "move":
+            target = finite_number(params.get("start_time"), "start_time", 0, 1e7)
+            if abs(target - start) < ARRANGEMENT_EPSILON:
+                raise invalid("The clip already starts at beat %g" % start)
+            self._arrangement_require_free(track, target, target + end - start, ignore=[clip])
+            return record(self._arrangement_rebuild(track, clip, target, float(clip.loop_start), float(clip.loop_end))
+                          if not getattr(clip, "looping", False) else self._arrangement_move_as_is(track, clip, target))
+
+        if not getattr(clip, "is_midi_clip", False):
+            raise ValueError("%s works on MIDI clips only" % action)
+
+        if action == "add_notes":
+            if not specs:
+                raise ValueError("notes must be a non-empty list")
+            self._checked_midi_clip_type_for_write(clip)
+            self._add_note_specs(clip, specs)
+            return record(clip, note_count=len(specs), clip_note_count=self._clip_note_count(clip))
+
+        if getattr(clip, "looping", False):
+            raise CommandFailure("looped_clip", "This clip is looped, so its length does not follow its loop points and it "
+                                 "cannot be trimmed or split here; turn its Loop switch off in Live first")
+        loop_start, loop_end = float(clip.loop_start), float(clip.loop_end)
+
+        if action == "split":
+            time_ = finite_number(params.get("time"), "time", 0, 1e7)
+            if not start + ARRANGEMENT_EPSILON < time_ < end - ARRANGEMENT_EPSILON:
+                raise invalid("time must fall inside the clip, after beat %g and before beat %g" % (start, end))
+            cut = loop_start + time_ - start
+            parked = self._arrangement_copy(track, clip, self._arrangement_parking(track, end))
+            try:
+                self._set_loop_points(parked, cut, loop_end)
+                clip.loop_end = cut
+                right = self._arrangement_copy(track, parked, time_)
+            except Exception as error:
+                details = {"rollback_complete": True}
+                try:
+                    clip.loop_end = loop_end
+                    track.delete_clip(parked)
+                except Exception as cleanup_error:
+                    details = {"rollback_complete": False, "cleanup_error": str(cleanup_error)}
+                raise CommandFailure("mutation_failed", str(error), details)
+            track.delete_clip(parked)
+            return {"clips": [record(clip), record(right)]}
+
+        # trim
+        if "start_time" not in params and "end_time" not in params:
+            raise invalid("Give start_time, end_time or both")
+        new_start = finite_number(params["start_time"], "start_time", 0, 1e7) if "start_time" in params else start
+        new_end = finite_number(params["end_time"], "end_time", 0, 1e7) if "end_time" in params else end
+        if abs(new_start - start) < ARRANGEMENT_EPSILON and abs(new_end - end) < ARRANGEMENT_EPSILON:
+            raise invalid("The clip already runs from beat %g to beat %g" % (start, end))
+        if new_end - new_start < MIN_ARRANGEMENT_CLIP_LENGTH:
+            raise invalid("The trimmed clip must end after it starts")
+        new_loop_start = loop_start + new_start - start
+        if new_loop_start < -ARRANGEMENT_EPSILON:
+            raise invalid("The clip has no content before beat %g to reveal" % (start - loop_start))
+        new_loop_end = new_loop_start + new_end - new_start
+        self._arrangement_require_free(track, new_start, new_end, ignore=[clip])
+        if abs(new_start - start) < ARRANGEMENT_EPSILON:
+            clip.loop_end = new_loop_end
+            if abs(clip.end_time - new_end) > 1e-3:
+                kept = float(clip.end_time)
+                clip.loop_end = loop_end
+                raise CommandFailure("mutation_failed", "Live kept the clip's end at beat %g" % kept, {"rollback_complete": True})
+            return record(clip)
+        return record(self._arrangement_rebuild(track, clip, new_start, max(0.0, new_loop_start), new_loop_end))
+
+    def _arrangement_move_as_is(self, track, clip, start):
+        """Move a looped clip: its loop points stay as they are."""
+        parked = self._arrangement_copy(track, clip, self._arrangement_parking(track, start + clip.end_time - clip.start_time))
+        home = float(clip.start_time)
+        track.delete_clip(clip)
+        try:
+            placed = self._arrangement_copy(track, parked, start)
+        except Exception as error:
+            raise CommandFailure(
+                "mutation_failed", "Could not place the clip at beat %g: %s. It was at beat %g and is now parked at beat %g; undo to put it back."
+                % (start, error, home, parked.start_time), {"rollback_complete": False, "parked_at": float(parked.start_time)})
+        track.delete_clip(parked)
+        return placed
 
     def _check_batch_references(self, value, index):
         """A parameter written {"from": n, "field": "a.b"} takes its value from item n's result."""
@@ -3053,11 +3300,14 @@ class AbletonMCP(ControlSurface):
                     "is_audio_clip": clip.is_audio_clip,
                     "is_playing": clip.is_playing,
                     "target_id": self._identity_for(clip),
+                    "clip_index": len(clips),
+                    "looping": bool(getattr(clip, "looping", False)),
                 })
 
             return {
                 "track_index": track_index,
                 "track_name": track.name,
+                "target_id": self._identity_for(track),
                 "clip_count": len(clips),
                 "clips": clips
             }
@@ -3155,17 +3405,26 @@ class AbletonMCP(ControlSurface):
                 )
 
             clip = clip_slot.clip
-
-            # Duplicate to arrangement at the requested beat position
-            track.duplicate_clip_to_arrangement(clip, float(destination_time))
-
-            return {
+            result = {
                 "success": True,
                 "track_index": track_index,
                 "track_name": track.name,
                 "clip_name": clip.name,
                 "destination_time": destination_time
             }
+            try:
+                self._arrangement_clips(track)
+            except ValueError:
+                # A host that cannot list arrangement clips: copy as before.
+                track.duplicate_clip_to_arrangement(clip, float(destination_time))
+                return result
+            start = finite_number(destination_time, "destination_time", 0, 1e7)
+            # Live overwrites whatever the copy lands on; refuse that instead.
+            self._arrangement_require_free(track, start, start + float(clip.length))
+            made = self._keeping_playhead(lambda: self._arrangement_copy(track, clip, start))
+            result.update(self._arrangement_record(track, track_index, made))
+            result["clip_name"] = clip.name
+            return result
         except Exception as e:
             self.log_message("Error duplicating clip to arrangement: " + str(e))
             raise
@@ -3179,6 +3438,13 @@ class AbletonMCP(ControlSurface):
         if song.is_playing:
             raise ValueError("Stop playback before creating a locator")
         original = float(song.current_song_time)
+        # A playhead write shows a tick later. Right after another locator the
+        # playhead still reads that locator's beat; return to where it was
+        # before that one, not to there.
+        returning = getattr(self, "_playhead_return", None)
+        if (returning is not None and abs(original - returning[1]) < 1e-3
+                and _command_clock() - returning[2] <= CHANGE_ECHO_WINDOW):
+            original = returning[0]
         existing = [cue for cue in song.cue_points if abs(cue.time - target) < 1e-3]
         if len(existing) > 1:
             raise ValueError("Multiple locators at this time")
@@ -3202,6 +3468,7 @@ class AbletonMCP(ControlSurface):
             finally:
                 if not song.is_playing and abs(song.current_song_time - target) < 1e-3:
                     song.current_song_time = original
+                    self._playhead_return = (original, target, _command_clock())
         def step():
             if song.is_playing:
                 raise CommandFailure("state_changed", "Playback started during locator creation")
@@ -3658,6 +3925,32 @@ class AbletonMCP(ControlSurface):
             if events:
                 self._passive_floor = events[-1]["seq"]
         return {"events": events, "count": len(events)}
+
+    def _cmd_reload_script(self, params):
+        """Re-read this file from disk and switch this instance to the new code.
+
+        Takes no code from the caller: it loads what is installed, which a
+        restart of Live would load anyway. Listeners and threads that are
+        already running keep their old code until then.
+        """
+        import importlib
+        if params:
+            raise ValueError("reload_script takes no parameters")
+        module = sys.modules.get(type(self).__module__)
+        path = getattr(module, "__file__", None)
+        if module is None or not path:
+            raise CommandFailure("reload_unsupported", "This script was not loaded from a file that can be read again")
+        previous = module.SCRIPT_VERSION
+        try:
+            # Check it parses first, so a broken file cannot half-replace the running code.
+            with open(path, "rb") as source:
+                compile(source.read(), path, "exec")
+        except SyntaxError as error:
+            raise CommandFailure("reload_failed", "The installed script does not parse (%s); the running script is unchanged" % error)
+        module = importlib.reload(module)
+        self.__class__ = getattr(module, type(self).__name__)
+        return {"script_version": module.SCRIPT_VERSION, "previous_version": previous,
+                "commands": len(module.SCRIPT_CAPABILITIES)}
 
     def _cmd_get_changes(self, params):
         """Events after the caller's cursor, without removing them."""

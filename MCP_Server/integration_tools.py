@@ -22,6 +22,8 @@ StructureAction = Literal[
     "duplicate_clip", "delete_track", "delete_scene", "delete_clip",
     "rename_track", "rename_scene", "rename_clip"]
 
+ArrangementClipAction = Literal["create", "add_notes", "move", "trim", "split", "delete"]
+
 # Shared parameter types. The description travels into each tool's schema.
 TrackIndex = Annotated[int, Field(description="Index within the chosen track_type list (0-based).")]
 RegularTrackIndex = Annotated[int, Field(description="Index of a regular track (0-based).")]
@@ -54,6 +56,19 @@ DESCRIPTIONS = {
     "get_simpler": "Read supported Simpler controls. Other device classes are rejected.",
     "edit_simpler": "Guarded Simpler control edit. Give at least one of voices, retrigger, playback_mode. Sample replacement/warp editing is deferred.",
     "get_structure": "Read bounded tracks/scenes with stable target IDs. Read slot/clip identities using get_target_identity.",
+    "edit_arrangement_clip": (
+        "Edit clips on the Arrangement timeline of one regular track, chosen by action. All times are beats from "
+        "the start of the song. Every action needs track_index and the track's target_id; every action except "
+        "create also needs clip_index and clip_id (the clip's target_id) from get_arrangement_clips. "
+        "create: a new empty, unlooped MIDI clip at start_time lasting length beats, optionally with name and "
+        "notes (note start_time counts from the clip's start). add_notes: add notes to an existing MIDI clip. "
+        "move: put the clip at start_time. trim: set start_time and/or end_time; what stays keeps its place in the "
+        "song, and a start can be moved earlier only to reveal content cut before. split: cut in two at time. "
+        "delete: remove the clip (disabled by default in the safety policy). "
+        "Nothing is ever placed on top of another clip: if the beats are not free the call fails with "
+        "would_overwrite and names what is there. move, a trim of the start and the right half of a split return a "
+        "new clip_index and target_id, and indices of later clips on the track can shift, so read the result. "
+        "trim and split work on unlooped MIDI clips only; move and delete also work on audio clips."),
     "edit_structure": "Guarded structural edit, chosen by action. Track actions need track_index and target_id; scene actions need scene_index and scene_id; clip actions need the track fields plus clip_index and clip_id. duplicate_clip also needs destination_index and destination_slot_id for an empty slot. create_track and create_scene append only; create_track with kind return adds a return track (track_type return in the result). Deletion is disabled by default in the safety policy. No arbitrary LOM properties.",
     "get_track_routing": "Read current/available audio or MIDI routing names. Unsupported routes are reported explicitly.",
     "set_track_routing": "Guarded routing edit using exact available names from get_track_routing. Change a type and its dependent channel in separate calls with a read in between; unsafe compound requests fail before any write.",
@@ -404,6 +419,28 @@ def register_tools(mcp, get_connection):
             scene_index=scene_index, scene_id=scene_id, clip_index=clip_index, clip_id=clip_id,
             destination_index=destination_index, destination_slot_id=destination_slot_id,
             kind=kind, name=name, clip_length=clip_length, expected_track_name=expected_track_name)
+
+    @tool
+    async def edit_arrangement_clip(
+        action: ArrangementClipAction,
+        track_index: RegularTrackIndex,
+        target_id: TargetId,
+        clip_index: Annotated[Optional[int], Field(description="Index into the track's arrangement clips. All actions except create.")] = None,
+        clip_id: Annotated[Optional[str], Field(description="That clip's target_id from get_arrangement_clips. All actions except create.")] = None,
+        start_time: Annotated[Optional[float], Field(description="Song beat. create and move: where the clip starts. trim: its new start.")] = None,
+        end_time: Annotated[Optional[float], Field(description="trim: the song beat where the clip should end.")] = None,
+        length: Annotated[Optional[float], Field(description="create: length in beats.")] = None,
+        time: Annotated[Optional[float], Field(description="split: the song beat to cut at, inside the clip.")] = None,
+        name: Annotated[Optional[str], Field(description="create: clip name, at most 256 characters.")] = None,
+        notes: Annotated[Optional[list[dict[str, Any]]], Field(description=(
+            "create and add_notes: notes as for add_notes_to_clip. Each needs pitch; start_time (beats from the "
+            "clip's start), duration, velocity, mute, probability, velocity_deviation, release_velocity are optional."))] = None,
+        expected_track_name: ExpectedTrackName = None,
+    ) -> str:
+        return await send(
+            "edit_arrangement_clip", action=action, track_index=track_index, target_id=target_id,
+            clip_index=clip_index, clip_id=clip_id, start_time=start_time, end_time=end_time, length=length,
+            time=time, name=name, notes=notes, expected_track_name=expected_track_name)
 
     # ── routing and mixer ────────────────────────────────────────────────────
     @tool

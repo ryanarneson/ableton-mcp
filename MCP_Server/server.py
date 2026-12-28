@@ -1217,7 +1217,9 @@ def get_arrangement_clips(ctx: Context, track_index: int) -> str:
     """
     List all clips placed in the Arrangement timeline for a track.
 
-    Returns each clip's name, start_time, end_time, length, and type.
+    Returns the track's target_id and, for each clip, its clip_index,
+    target_id, name, start_time, end_time, length, looping and type: what
+    edit_arrangement_clip needs to address it.
 
     Parameters:
     - track_index: The index of the track to inspect
@@ -1246,6 +1248,10 @@ def duplicate_to_arrangement(
     Uses Live's track.duplicate_clip_to_arrangement() API (Live 11 / 12).
     The clip is placed at destination_time beats from the start of the
     arrangement on the same track it lives in.
+
+    Fails with would_overwrite, changing nothing, when the beats the copy
+    would cover are not free on that track. The answer names the new
+    arrangement clip's clip_index and target_id for edit_arrangement_clip.
 
     Typical workflow:
       1. create_clip / add_notes_to_clip to build a Session clip
@@ -1276,9 +1282,13 @@ def duplicate_to_arrangement(
         )
         clip_name = result.get("clip_name", "clip")
         track_name = result.get("track_name", f"track {track_index}")
+        made = ""
+        if result.get("target_id") is not None:
+            made = (f" (arrangement clip_index {result.get('clip_index')}, target_id {result['target_id']}, "
+                    f"beats {result.get('start_time')} to {result.get('end_time')})")
         return (
             f"Duplicated '{clip_name}' from Session slot {clip_index} "
-            f"on '{track_name}' to arrangement at beat {destination_time}"
+            f"on '{track_name}' to arrangement at beat {destination_time}{made}"
         )
     except Exception as e:
         logger.error(f"Error duplicating clip to arrangement: {str(e)}")

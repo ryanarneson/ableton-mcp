@@ -15,12 +15,13 @@ import os
 import re
 import shutil
 import sys
+from typing import Any
 from pathlib import Path
 
 logger = logging.getLogger("ableton-mcp-remote-script")
 
 # Must match SCRIPT_VERSION in AbletonMCP_Remote_Script/__init__.py
-EXPECTED_REMOTE_SCRIPT_VERSION = "1.11.1"
+EXPECTED_REMOTE_SCRIPT_VERSION = "1.12.0"
 REMOTE_SCRIPT_FOLDER_NAME = "AbletonMCP"
 
 
@@ -254,6 +255,13 @@ def install_remote_script(
     return results
 
 
+def reload_in_live() -> dict[str, Any]:
+    """Ask the running Remote Script to load the file just installed."""
+    from .server import get_ableton_connection
+
+    return get_ableton_connection().send_command("reload_script", {})
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
@@ -290,6 +298,14 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Dev only: copy repo AbletonMCP_Remote_Script into package bundle",
     )
+    parser.add_argument(
+        "--reload",
+        action="store_true",
+        help=(
+            "After installing, ask the running Live to load the new script without a restart "
+            "(development convenience; restart Live for a clean start)"
+        ),
+    )
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -321,6 +337,19 @@ def main(argv: list[str] | None = None) -> int:
         r.get("status") in {"installed", "updated", "unchanged"} for r in results
     ):
         return 1
+
+    if args.reload:
+        try:
+            loaded = reload_in_live()
+        except Exception as error:
+            print(f"\nCould not reload in the running Live ({error}).")
+        else:
+            version = loaded.get("script_version")
+            if version == EXPECTED_REMOTE_SCRIPT_VERSION:
+                print(f"\nLive reloaded the script: {loaded.get('previous_version')} → {version}. No restart needed "
+                      "to try it; restart Live once before final checks for a clean start.")
+                return 0
+            print(f"\nLive reloaded but is running {version}, not {EXPECTED_REMOTE_SCRIPT_VERSION}.")
 
     print(
         "\nIf Ableton was already open: restart Live, or re-select AbletonMCP "

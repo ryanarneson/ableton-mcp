@@ -15,7 +15,8 @@ class FakeLive:
         self.version, self.drop_notes, self.allow_delete = version, drop_notes, allow_delete
         self.kept_color = kept_color
         self.notes, self.sent = [], []
-        self.batch_fails = self.silent = self.ignores_scope = False
+        self.batch_fails = self.silent = self.ignores_scope = self.clips_stay_put = False
+        self.arrangement = None
 
     def __call__(self, command, params=None):
         params = params or {}
@@ -59,6 +60,17 @@ class FakeLive:
         if command == "get_notes":
             start, span = params["from_time"], params["time_span"]
             return {"notes": [n for n in self.notes if self.ignores_scope or start <= n["start_time"] < start + span]}
+        if command == "edit_arrangement_clip":
+            if params["action"] == "create":
+                self.arrangement = {"clip_index": 0, "target_id": "c1", "start_time": params["start_time"],
+                                    "end_time": params["start_time"] + params["length"]}
+            elif params["action"] == "move" and not self.clips_stay_put:
+                length = self.arrangement["end_time"] - self.arrangement["start_time"]
+                self.arrangement = {"clip_index": 0, "target_id": "c2", "start_time": params["start_time"],
+                                    "end_time": params["start_time"] + length}
+            return dict(self.arrangement)
+        if command == "get_arrangement_clips":
+            return {"clips": [dict(self.arrangement)]}
         if command == "set_track_color":
             kept = params["color_index"] if self.kept_color is None else self.kept_color
             return {"color_index": kept, "color": "#ff0000"}
@@ -105,6 +117,21 @@ def test_a_ranged_note_read_that_returns_every_note_fails_the_run():
 def test_writes_that_leave_no_trace_in_the_change_feed_fail_the_run():
     live = FakeLive()
     live.silent = True
+    assert _run(live, write=True).failures == 1
+
+
+def test_write_run_creates_and_moves_an_arrangement_clip_on_the_scratch_track():
+    live = FakeLive()
+    assert _run(live, write=True).failures == 0
+    edits = [params for command, params in live.sent if command == "edit_arrangement_clip"]
+    assert [e["action"] for e in edits] == ["create", "move"]
+    assert all((e["track_index"], e["target_id"]) == (2, "t9") for e in edits)
+    assert (edits[1]["clip_index"], edits[1]["clip_id"]) == (0, "c1")
+
+
+def test_an_arrangement_clip_that_did_not_move_fails_the_run():
+    live = FakeLive()
+    live.clips_stay_put = True
     assert _run(live, write=True).failures == 1
 
 
