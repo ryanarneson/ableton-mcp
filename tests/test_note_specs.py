@@ -146,12 +146,23 @@ class FakeClip(object):
             self.add_new_notes = self._add_new_notes
 
     def _add_new_notes(self, specs):
-        self.notes.extend(dict(s.__dict__) for s in specs)
+        for spec in specs:
+            new = dict(spec.__dict__)
+            # Like Live: a new note replaces a same-pitch note it overlaps.
+            self.notes = [n for n in self.notes if not (
+                n["pitch"] == new["pitch"]
+                and n["start_time"] < new["start_time"] + new["duration"]
+                and new["start_time"] < n["start_time"] + n["duration"])]
+            self.notes.append(new)
 
     def set_notes(self, tuples):
         self.legacy_writes.extend(tuples)
 
     def get_notes_extended(self, from_pitch, pitch_span, from_time, time_span):
+        return [note for note in self.get_all_notes_extended()
+                if from_time <= note.start_time < from_time + time_span]
+
+    def get_all_notes_extended(self):
         return [FakeNote(note_id=i + 1, **n) for i, n in enumerate(self.notes)]
 
     def remove_notes_extended(self, *args):
@@ -220,7 +231,9 @@ NOTE = {"pitch": 60, "start_time": 0.0, "duration": 1.0, "velocity": 100,
 def test_add_uses_add_new_notes_and_keeps_all_fields(rs, fake_live):
     clip = FakeClip(midi_clip_type=0)
     result = make_script(rs, clip)._add_notes_to_clip(0, 0, [NOTE, {"pitch": 62}])
-    assert result == {"note_count": 2, "api_used": "add_new_notes",
+    assert result == {"note_count": 2, "clip_note_count_before": 0,
+                      "clip_note_count": 2, "clip_end": 4.0,
+                      "notes_outside_clip": [], "api_used": "add_new_notes",
                       "midi_clip_type": 0}
     assert clip.notes[0]["release_velocity"] == 20.0
     assert clip.notes[0]["probability"] == 0.5
@@ -330,7 +343,7 @@ def test_server_result_reports_api_used(fake_conn):
     fake_conn(response={"note_count": 1, "api_used": "add_new_notes",
                         "midi_clip_type": 0})
     out = call(server.add_notes_to_clip, None, 0, 0, [NOTE])
-    assert "Added 1 note(s)" in out
+    assert "Sent 1 note(s)" in out and "did not report" in out
     assert "api_used=add_new_notes" in out
     assert "midi_clip_type=0" in out
 

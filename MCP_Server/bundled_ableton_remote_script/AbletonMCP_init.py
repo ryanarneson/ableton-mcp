@@ -40,7 +40,7 @@ EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.9.0"
+SCRIPT_VERSION = "1.9.1"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -958,7 +958,8 @@ class AbletonMCP(ControlSurface):
                 track_index = params.get("track_index", 0)
                 clip_index = params.get("clip_index", 0)
                 path = params.get("path", "")
-                response["result"] = self._create_audio_clip(track_index, clip_index, path)
+                response["result"] = self._create_audio_clip(
+                    track_index, clip_index, path, params.get("warping"))
             elif command_type == "add_notes_to_clip":
                 track_index = params.get("track_index", 0)
                 clip_index = params.get("clip_index", 0)
@@ -2172,8 +2173,30 @@ class AbletonMCP(ControlSurface):
             self.log_message("Error creating clip: " + str(e))
             raise
 
-    def _create_audio_clip(self, track_index, clip_index, path):
+    def _audio_clip_report(self, clip):
+        """What Live made of an imported file, next to the file's own length."""
+        report = {
+            "name": clip.name,
+            "length": float(clip.length),
+            "is_audio_clip": bool(clip.is_audio_clip),
+            "warping": self._safe_attr(clip, "warping", bool, None),
+            "warp_mode": self._safe_attr(clip, "warp_mode", int, None),
+            "tempo": float(self._song.tempo),
+            "file_seconds": None,
+            "file_beats_at_tempo": None,
+        }
+        samples = self._safe_attr(clip, "sample_length", float, None)
+        rate = self._safe_attr(clip, "sample_rate", float, None)
+        if samples is not None and rate:
+            report["file_seconds"] = samples / rate
+            report["file_beats_at_tempo"] = report["file_seconds"] * report["tempo"] / 60.0
+        return report
+
+    def _create_audio_clip(self, track_index, clip_index, path, warping=None):
         """Create an audio clip in the specified audio track clip slot by importing a file.
+
+        warping=None keeps whatever Live's auto-warp decided; True/False sets
+        Clip.warping after the import. The reply always reports the result.
 
         Requires Ableton Live 12.0.5 or newer (the underlying
         ClipSlot.create_audio_clip Live API was introduced in 12.0.5 — it is
@@ -2182,6 +2205,9 @@ class AbletonMCP(ControlSurface):
         try:
             if not path:
                 raise ValueError("Audio file path is required")
+
+            if warping is not None and not isinstance(warping, bool):
+                raise ValueError("warping must be true, false or omitted")
 
             if not os.path.isabs(path):
                 raise ValueError("Audio file path must be absolute (got: %s)" % path)
@@ -2209,13 +2235,31 @@ class AbletonMCP(ControlSurface):
                 )
 
             clip_slot.create_audio_clip(path)
+            clip = clip_slot.clip
+            if warping is None:
+                return self._audio_clip_report(clip)
 
-            result = {
-                "name": clip_slot.clip.name,
-                "length": clip_slot.clip.length,
-                "is_audio_clip": clip_slot.clip.is_audio_clip
-            }
-            return result
+            auto_warped_length = float(clip.length)
+            auto_warping = self._safe_attr(clip, "warping", bool, None)
+            warping_error = None
+            try:
+                clip.warping = warping
+            except Exception as error:
+                warping_error = str(error)
+
+            def settled():
+                # The clip exists either way, so report it rather than fail:
+                # an error here would invite a retry into an occupied slot.
+                if warping_error is None and self._safe_attr(clip, "warping", bool, None) != warping:
+                    return _WAIT_FOR_TICK
+                report = self._audio_clip_report(clip)
+                report["warping_requested"] = warping
+                report["auto_warping"] = auto_warping
+                report["auto_warped_length"] = auto_warped_length
+                if warping_error is not None:
+                    report["warping_error"] = warping_error
+                return report
+            return DeferredOperation(settled, max_ticks=20)
         except Exception as e:
             self.log_message("Error creating audio clip: " + str(e))
             raise
@@ -2254,6 +2298,7 @@ class AbletonMCP(ControlSurface):
             except Exception:
                 Spec = None
 
+            count_before = self._clip_note_count(clip)
             ignored_fields = []
             if Spec is not None and hasattr(clip, "add_new_notes"):
                 clip.add_new_notes(tuple(Spec(**s) for s in specs))
@@ -2267,8 +2312,17 @@ class AbletonMCP(ControlSurface):
                 api_used = "set_notes"
                 ignored_fields = extended_fields_in(notes)
 
+            clip_end = self._clip_audible_end(clip)
             result = {
+                # note_count is what was sent; the clip_note_count_* pair is
+                # what Live holds, read from the clip itself.
                 "note_count": len(specs),
+                "clip_note_count_before": count_before,
+                "clip_note_count": self._clip_note_count(clip),
+                "clip_end": clip_end,
+                "notes_outside_clip": [] if clip_end is None else [
+                    {"pitch": s["pitch"], "start_time": s["start_time"]}
+                    for s in specs if s["start_time"] >= clip_end][:100],
                 "api_used": api_used,
                 "midi_clip_type": midi_clip_type,
             }
@@ -3358,15 +3412,43 @@ class AbletonMCP(ControlSurface):
         }
 
 
+    def _raw_extended_notes(self, clip):
+        """Every note the clip holds, including ones past its end.
+
+        Live keeps notes written beyond the clip end; a window of clip.length
+        hides them, so readers and the write check would disagree.
+        """
+        whole = getattr(clip, "get_all_notes_extended", None)
+        if callable(whole):
+            return whole()
+        return clip.get_notes_extended(0, 128, 0.0, float(clip.length) + 1.0)
+
+    def _clip_note_count(self, clip):
+        """Number of notes Live holds in the clip, or None if it cannot be read."""
+        try:
+            if hasattr(clip, "get_notes_extended") or hasattr(clip, "get_all_notes_extended"):
+                return len(self._raw_extended_notes(clip))
+            if hasattr(clip, "get_notes"):
+                return len(clip.get_notes(0.0, 0, float(clip.length) + 1.0, 128))
+        except Exception as e:
+            self.log_message("Note count read failed: " + str(e))
+        return None
+
+    def _clip_audible_end(self, clip):
+        """Beat after which a note cannot sound: loop end, or end marker when not looping."""
+        attr = "loop_end" if self._safe_attr(clip, "looping", bool, False) else "end_marker"
+        end = self._safe_attr(clip, attr, float, None)
+        return end if end is not None else self._safe_attr(clip, "length", float, None)
+
     def _notes_from_clip(self, clip):
         """Extract MIDI notes from a clip (incl. MPE/expression when available)."""
         notes = []
         if not clip or not getattr(clip, "is_midi_clip", False):
             return notes
 
-        if hasattr(clip, "get_notes_extended"):
+        if hasattr(clip, "get_notes_extended") or hasattr(clip, "get_all_notes_extended"):
             try:
-                raw = clip.get_notes_extended(0, 128, 0.0, float(clip.length) + 1.0)
+                raw = self._raw_extended_notes(clip)
                 for n in raw:
                     entry = {
                         "pitch": int(getattr(n, "pitch", 0)),
