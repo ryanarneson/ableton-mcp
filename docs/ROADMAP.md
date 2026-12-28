@@ -72,6 +72,15 @@ Built and checked on Live 12.4.1. The spec format is in `docs/session-spec.md`.
 - Found: timeline automation written through the carrier clip stops just short of its last point, and the parameter then reads as before. State tables therefore require an `end`. A fixed value written to an automated parameter switches the automation off, so the builder never does that. A user's default preset can rename a device as it is inserted, so a device is named in the same batch that inserts it.
 - Not done: groups (the guides route to buses and use none; the seed-group route stays in Phase 5c), devices inside rack chains, moving a device that is in the wrong order, and a spec written from one of the production guides (to be done from the cleaned-up guides).
 
+## Guide trial — Threshold Track 1 built from a spec (2026-12-28, script 1.14.1)
+The template and Track 1 session of the Threshold guide (V8.2) were written as a spec and built into an empty set on Live 12.4.1: tempo, six returns, five buses with their sidechain compressors, ten routed element tracks, the monitoring master chain, eleven cue-sheet locators and three volume fades. Fixed on the way: compressor ratios as shown ("1.5 : 1", "inf : 1"); stepped knobs Live does not flag as stepped (Glue Compressor's Ratio); plugin devices cannot be renamed, so they are found by plugin name and by being a plugin.
+What the guide asks for that a spec cannot do yet, in the order the guide leans on it:
+- Levels and sidechain thresholds are given as meter readings (peak dBFS at the track output, dB of gain reduction), not as fader or parameter values. Needs Phase 6.
+- Devices inside rack chains (the Sub Bus character path, the Drone Bus three-path split) and macro mapping with Macro Variations T1 to T7. Needs Phase 5c.
+- Max for Live devices cannot be inserted by name (Granulator III, Envelope Follower); they need a browser path, and their mappings need 5c.
+- Third-party plugin patches live in the plugin's own window.
+- MIDI clips with per-note probability and scale mode; audio imports; the Spine session's album-length automation of device parameters from the Rack Sheets.
+
 ## Phase 5c — Beyond the scripting API
 For what the API cannot do. Each route needs a spike before it is promised.
 - Groups: the seed-group route works (see the Phase 5 spike). Build it into the session builder: the template carries one seed group holding one track; each group needed is a duplicate of it; tracks are added by creating them at the index of the group's last track, which stays last. A set with no group at all still needs a keystroke or a patched set file.

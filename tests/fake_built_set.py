@@ -33,6 +33,7 @@ class FakeSet:
         self.master = self._track("Main", "master")
         self.plugins = {"Vital": "query:Plugins#Vital"}
         self.default_names = {}        # a user's default preset can give a new device another name
+        self.plugin_device_names = {}  # a plugin's device can be called something other than its browser entry
         self.sent, self.fail_on, self._next = [], {}, 0
 
     # ── building blocks ──────────────────────────────────────────────────────
@@ -264,6 +265,8 @@ class FakeSet:
                                      self.default_names.get(params["device_name"], params["device_name"]))
             return self._device_record(device, len(track["devices"]) - 1)
         track, device = self._device_at(params, True)
+        if device["class_name"] == "PluginDevice":
+            raise RuntimeError("Readback mismatch for name")       # Live keeps a plugin device's own name
         device["name"] = params["name"]
         return self._device_record(device, params["device_path"][0])
 
@@ -276,7 +279,7 @@ class FakeSet:
     def _do_load_browser_item(self, params):
         track = self._list(params)[params["track_index"]]
         name = next(name for name, uri in self.plugins.items() if uri == params["item_uri"])
-        track["devices"].append(self._device(name, "PluginDevice", PLUGIN_PARAMETERS))
+        track["devices"].append(self._device(self.plugin_device_names.get(name, name), "PluginDevice", PLUGIN_PARAMETERS))
         return {"loaded": True, "new_devices": [name]}
 
     def _do_set_device_parameter_value(self, params):

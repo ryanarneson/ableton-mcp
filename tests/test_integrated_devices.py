@@ -99,3 +99,22 @@ def test_a_falling_rounded_display_can_be_hit(setup):
     p.min, p.max = 0.0, 1.0
     p.str_for_value = lambda v: '%d %%' % round(100 - v * 100)
     assert inst._value_for_display(p, '25 %') == pytest.approx(0.75, abs=0.004)
+
+
+def test_a_compressor_ratio_is_set_as_it_is_shown(setup):
+    """Compressor's Ratio reads '4.00 : 1'."""
+    rs, inst, dev, p, args = setup
+    p.min, p.max = 0.0, 1.0
+    p.str_for_value = lambda v: 'inf : 1' if v >= 1 else '%.2f : 1' % (1 + 9 * v)      # the top of the knob
+    assert inst._value_for_display(p, '1.5 : 1') == pytest.approx(0.5 / 9, abs=1e-3)
+    assert inst._value_for_display(p, '2:1') == pytest.approx(1 / 9.0, abs=1e-3)
+
+
+@pytest.mark.parametrize('text, value', [('2', 0.0), ('4', 1.0), ('10', 2.0)])
+def test_a_stepped_knob_that_live_does_not_flag_lands_on_a_whole_step(setup, text, value):
+    """Glue Compressor's Ratio runs 0..2 and reads '2', '4', '10'; Live snaps
+    anything between to a whole step, so only a whole step reads back."""
+    rs, inst, dev, p, args = setup
+    p.min, p.max = 0.0, 2.0
+    p.str_for_value = lambda v: ['2', '4', '10'][int(round(v))]
+    assert inst._value_for_display(p, text) == value
