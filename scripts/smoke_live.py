@@ -86,6 +86,33 @@ class Smoke:
         self.check("transport", transport)
         self.check("target identity", identity)
 
+    # ── through the MCP tool layer ───────────────────────────────────────────
+    def tool_layer_checks(self):
+        """The checks above send raw commands; these go through the tools a client calls."""
+        import asyncio
+        import json
+
+        def call(name, **arguments):
+            content = asyncio.run(server.mcp.call_tool(name, arguments))
+            blocks = content[0] if isinstance(content, tuple) else content
+            return blocks[0].text
+
+        def registered():
+            names = {tool.name for tool in asyncio.run(server.mcp.list_tools())}
+            missing = {"get_session_info", "get_mixer_state", "edit_structure", "set_track_mixer"} - names
+            if missing:
+                raise RuntimeError(f"tools not registered: {sorted(missing)}")
+            return f"{len(names)} tools"
+
+        def typed_read():
+            mixer = json.loads(call("get_mixer_state", track_type="master"))
+            if not mixer.get("target_id"):
+                raise RuntimeError("no target_id in the master mixer state")
+            return ""
+
+        self.check("MCP tools registered", registered)
+        self.check("typed tool read (master mixer)", typed_read)
+
     # ── write ────────────────────────────────────────────────────────────────
     def write_checks(self):
         created = {}
@@ -144,6 +171,7 @@ def main(argv=None) -> int:
 
     smoke = Smoke(connection.send_command)
     smoke.read_checks()
+    smoke.tool_layer_checks()
     if args.write:
         smoke.write_checks()
     connection.disconnect()

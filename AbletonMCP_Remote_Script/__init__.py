@@ -40,7 +40,7 @@ EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.9.1"
+SCRIPT_VERSION = "1.9.2"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -84,6 +84,19 @@ SCRIPT_CAPABILITIES = [
     "drain_passive_events",
     "set_device_parameter",
 ]
+
+# Index-addressed writes that accept optional target_id (the track) and, where
+# a clip already exists, clip_id. The value says where clip_index points.
+WRITE_IDENTITY_COMMANDS = {
+    "create_clip": None,
+    "create_audio_clip": None,
+    "load_browser_item": None,
+    "load_instrument_or_effect": None,
+    "add_notes_to_clip": "session",
+    "clear_notes_from_clip": "session",
+    "duplicate_session_clip_to_arrangement": "session",
+    "set_arrangement_clip_name": "arrangement",
+}
 
 ROUTING_FIELDS = (("input_type", "input_routing_type"), ("input_channel", "input_routing_channel"),
                   ("output_type", "output_routing_type"), ("output_channel", "output_routing_channel"))
@@ -925,6 +938,8 @@ class AbletonMCP(ControlSurface):
         }
         
         try:
+            if command_type in WRITE_IDENTITY_COMMANDS:
+                self._check_write_identity(params, WRITE_IDENTITY_COMMANDS[command_type])
             # Route the command to the appropriate handler
             if command_type in INTEGRATION_COMMANDS:
                 response["result"] = getattr(self, INTEGRATION_COMMANDS[command_type][0])(params)
@@ -1100,6 +1115,7 @@ class AbletonMCP(ControlSurface):
             "capabilities": list(SCRIPT_CAPABILITIES),
             "snapshot_schema": "ableton_mcp_snapshot_v2",
             "passive_listeners": True,
+            "write_identity_check": True,
         }
     
     def _safe_song_property(self, attr, cast, default):
@@ -2055,6 +2071,34 @@ class AbletonMCP(ControlSurface):
         fields.update({"target_id": self._identity_for(obj), "name": str(getattr(obj, "name", ""))})
         return fields
 
+    def _check_write_identity(self, params, clip_location):
+        """Optional identity check for index-addressed writes; no-op when no ID is given.
+
+        Runs before the handler, so a stale index is refused before anything
+        is written.
+        """
+        target_id, clip_id = params.get("target_id"), params.get("clip_id")
+        if target_id is None and clip_id is None:
+            return
+        tracks = self._song.tracks
+        track = tracks[strict_index(params.get("track_index", 0), "track_index", len(tracks))]
+        if target_id is not None:
+            self._check_identity(track, target_id, True)
+        if clip_id is None:
+            return
+        if clip_location == "session":
+            slots = track.clip_slots
+            slot = slots[strict_index(params.get("clip_index", 0), "clip_index", len(slots))]
+            if not slot.has_clip:
+                raise CommandFailure("stale_target", "Session slot is empty; read the target again")
+            clip = slot.clip
+        elif clip_location == "arrangement":
+            clips = list(track.arrangement_clips)
+            clip = clips[strict_index(params.get("clip_index", 0), "clip_index", len(clips))]
+        else:
+            raise ValueError("clip_id is not accepted by this command")
+        self._check_identity(clip, clip_id, True)
+
     def _get_target_identity(self, params):
         track, kind, index = self._resolve_track(params)
         record = self._target_record(track, track_type=kind, track_index=index)
@@ -2500,7 +2544,8 @@ class AbletonMCP(ControlSurface):
                     "color": clip.color,
                     "is_midi_clip": clip.is_midi_clip,
                     "is_audio_clip": clip.is_audio_clip,
-                    "is_playing": clip.is_playing
+                    "is_playing": clip.is_playing,
+                    "target_id": self._identity_for(clip),
                 })
 
             return {

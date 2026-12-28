@@ -189,11 +189,12 @@ async def server_lifespan(server: FastMCP) -> AsyncIterator[Dict[str, Any]]:
 
         script_info = None
         try:
-            ableton = get_ableton_connection()
+            get_ableton_connection()
             logger.info("Successfully connected to Ableton on startup")
-            from .script_handshake import handshake
+            from .script_handshake import get_cached_script_info
 
-            script_info = handshake(ableton.send_command)
+            # get_ableton_connection() handshakes on every new connection.
+            script_info = get_cached_script_info()
         except Exception as e:
             logger.warning(f"Could not connect to Ableton on startup: {str(e)}")
             logger.warning("Make sure the Ableton Remote Script is running")
@@ -242,7 +243,12 @@ def get_ableton_connection():
             except:
                 pass
             _ableton_connection = None
-    
+    elif _ableton_connection is not None:
+        # Dropped after an earlier failure. Start over so the new connection
+        # gets a fresh handshake instead of reconnecting lazily inside
+        # send_command with a stale capability cache.
+        _ableton_connection = None
+
     # Connection doesn't exist or is invalid, create a new one
     if _ableton_connection is None:
         max_attempts = 3
@@ -252,6 +258,13 @@ def get_ableton_connection():
                 _ableton_connection = AbletonConnection(host=ABLETON_HOST, port=ABLETON_PORT)
                 if _ableton_connection.connect():
                     logger.info("Created new persistent connection to Ableton")
+                    # Every new connection may be to a different Live or script
+                    # (Live started after the server, or restarted with an
+                    # updated script), so the capability cache is refreshed here
+                    # rather than only at server startup. handshake() records
+                    # its own failures and never raises.
+                    from .script_handshake import handshake
+                    handshake(_ableton_connection.send_command)
                     return _ableton_connection
                 else:
                     _ableton_connection = None
@@ -271,6 +284,30 @@ def get_ableton_connection():
             raise Exception("Could not connect to Ableton. Make sure the Remote Script is running.")
     
     return _ableton_connection
+
+
+def _identity_fields(target_id=None, clip_id=None) -> dict:
+    """Optional identity checks for the index-addressed write tools.
+
+    An older Remote Script would ignore these fields and write anyway, which
+    is the opposite of what the caller asked for, so that is an error here.
+    """
+    fields = {}
+    if target_id is not None:
+        fields["target_id"] = target_id
+    if clip_id is not None:
+        fields["clip_id"] = clip_id
+    if fields:
+        from .remote_script_install import EXPECTED_REMOTE_SCRIPT_VERSION
+        from .script_handshake import get_cached_script_info
+        info = get_cached_script_info() or {}
+        if not info.get("write_identity_check"):
+            raise RuntimeError(
+                "The loaded Remote Script "
+                f"(version {info.get('script_version')!r}, expected {EXPECTED_REMOTE_SCRIPT_VERSION}) "
+                "cannot check target_id/clip_id on this command, so nothing was sent. "
+                "Run `ableton-mcp-install-script` and restart Ableton Live, or call again without the IDs.")
+    return fields
 
 
 # Core Tool endpoints
@@ -420,45 +457,6 @@ def get_device_parameters(
 
 
 @mcp.tool()
-def set_device_parameter(
-    ctx: Context,
-    track_index: int,
-    device_index: int,
-    parameter_index: int,
-    value: float,
-) -> str:
-    """
-    Set a device parameter to a specific value.
-
-    Use get_device_parameters first to discover parameter indices and ranges.
-
-    Parameters:
-    - track_index: Track that owns the device
-    - device_index: Index into the track's device chain
-    - parameter_index: Index into device.parameters
-    - value: New parameter value (Live parameter units)
-    """
-    try:
-        ableton = get_ableton_connection()
-        result = ableton.send_command(
-            "set_device_parameter",
-            {
-                "track_index": track_index,
-                "device_index": device_index,
-                "parameter_index": parameter_index,
-                "value": value,
-            },
-        )
-        return (
-            f"Set {result.get('name', 'parameter')} "
-            f"{result.get('old_value')} → {result.get('value')}"
-        )
-    except Exception as e:
-        logger.error(f"Error setting device parameter: {str(e)}")
-        return f"Error setting device parameter: {str(e)}"
-
-
-@mcp.tool()
 def get_session_snapshot(
     ctx: Context,
     include_notes: bool = True,
@@ -495,61 +493,7 @@ def get_session_snapshot(
 
 
 @mcp.tool()
-def create_midi_track(ctx: Context, index: int = -1) -> str:
-    """
-    Create a new MIDI track in the Ableton session.
-
-    Parameters:
-    - index: The index to insert the track at (-1 = end of list)
-    """
-    try:
-        ableton = get_ableton_connection()
-        result = ableton.send_command("create_midi_track", {"index": index})
-        return f"Created new MIDI track: {result.get('name', 'unknown')}"
-    except Exception as e:
-        logger.error(f"Error creating MIDI track: {str(e)}")
-        return f"Error creating MIDI track: {str(e)}"
-
-
-@mcp.tool()
-def create_audio_track(ctx: Context, index: int = -1) -> str:
-    """
-    Create a new audio track in the Ableton session.
-
-    Use this for recorded or imported audio (samples, stems, vocals). For MIDI
-    instruments use create_midi_track instead.
-
-    Parameters:
-    - index: The index to insert the track at (-1 = end of list)
-    """
-    try:
-        ableton = get_ableton_connection()
-        result = ableton.send_command("create_audio_track", {"index": index})
-        return f"Created new audio track: {result.get('name', 'unknown')}"
-    except Exception as e:
-        logger.error(f"Error creating audio track: {str(e)}")
-        return f"Error creating audio track: {str(e)}"
-
-
-@mcp.tool()
-def set_track_name(ctx: Context, track_index: int, name: str) -> str:
-    """
-    Set the name of a track.
-
-    Parameters:
-    - track_index: The index of the track to rename
-    - name: The new name for the track
-    """
-    try:
-        ableton = get_ableton_connection()
-        result = ableton.send_command("set_track_name", {"track_index": track_index, "name": name})
-        return f"Renamed track to: {result.get('name', name)}"
-    except Exception as e:
-        logger.error(f"Error setting track name: {str(e)}")
-        return f"Error setting track name: {str(e)}"
-
-@mcp.tool()
-def create_clip(ctx: Context, track_index: int, clip_index: int, length: float = 4.0) -> str:
+def create_clip(ctx: Context, track_index: int, clip_index: int, length: float = 4.0, target_id: str = None) -> str:
     """
     Create a new MIDI clip in the specified track and clip slot.
 
@@ -557,14 +501,17 @@ def create_clip(ctx: Context, track_index: int, clip_index: int, length: float =
     - track_index: The index of the track to create the clip in
     - clip_index: The index of the clip slot to create the clip in
     - length: The length of the clip in beats (default: 4.0)
+    - target_id: Optional. The track's target_id from get_target_identity. When
+      given, Live refuses the write unless the track at track_index is still
+      that track (tracks shift when one is added, deleted or moved).
     """
     try:
         ableton = get_ableton_connection()
-        result = ableton.send_command("create_clip", {
-            "track_index": track_index, 
-            "clip_index": clip_index, 
+        ableton.send_command("create_clip", dict({
+            "track_index": track_index,
+            "clip_index": clip_index,
             "length": length
-        })
+        }, **_identity_fields(target_id)))
         return f"Created new clip at track {track_index}, slot {clip_index} with length {length} beats"
     except Exception as e:
         logger.error(f"Error creating clip: {str(e)}")
@@ -610,7 +557,7 @@ def _format_audio_clip_result(result, track_index: int, clip_index: int, request
 
 
 @mcp.tool()
-def create_audio_clip(ctx: Context, track_index: int, clip_index: int, path: str, warping: bool = None) -> str:
+def create_audio_clip(ctx: Context, track_index: int, clip_index: int, path: str, warping: bool = None, target_id: str = None) -> str:
     """
     Create a new audio clip in an audio track's clip slot by importing a file.
 
@@ -627,6 +574,9 @@ def create_audio_clip(ctx: Context, track_index: int, clip_index: int, path: str
       imported file and round its length to a whole number of bars, which
       makes it drift against the set. Pass false to keep the file's own
       timing, or true to force warping on.
+    - target_id: Optional. The track's target_id from get_target_identity. When
+      given, Live refuses the write unless the track at track_index is still
+      that track (tracks shift when one is added, deleted or moved).
 
     The reply reports whether the clip is warped, its length, and the file's
     own length, and warns when auto-warp changed the length.
@@ -636,6 +586,7 @@ def create_audio_clip(ctx: Context, track_index: int, clip_index: int, path: str
         params = {"track_index": track_index, "clip_index": clip_index, "path": path}
         if warping is not None:
             params["warping"] = warping
+        params.update(_identity_fields(target_id))
         result = ableton.send_command("create_audio_clip", params)
         return _format_audio_clip_result(result, track_index, clip_index, warping)
     except Exception as e:
@@ -648,6 +599,8 @@ def add_notes_to_clip(
     track_index: int,
     clip_index: int,
     notes: List[Dict[str, Union[int, float, bool]]],
+    target_id: str = None,
+    clip_id: str = None,
 ) -> str:
     """
     Add MIDI notes to a Session clip. Writes are additive; use
@@ -678,14 +631,20 @@ def add_notes_to_clip(
     - track_index: The index of the track containing the clip
     - clip_index: The index of the clip slot containing the clip
     - notes: List of note dictionaries as described above
+    - target_id: Optional. The track's target_id from get_target_identity. When
+      given, Live refuses the write unless the track at track_index is still
+      that track (tracks shift when one is added, deleted or moved).
+    - clip_id: Optional. The clip's target_id from get_target_identity (or
+      get_notes). When given, Live refuses the write unless the clip at
+      clip_index is still that clip.
     """
     try:
         ableton = get_ableton_connection()
-        result = ableton.send_command("add_notes_to_clip", {
+        result = ableton.send_command("add_notes_to_clip", dict({
             "track_index": track_index,
             "clip_index": clip_index,
             "notes": notes
-        })
+        }, **_identity_fields(target_id, clip_id)))
     except Exception as e:
         logger.error(f"Error adding notes to clip: {str(e)}")
         raise ToolError(f"Error adding notes to clip: {str(e)}") from e
@@ -733,6 +692,8 @@ def clear_notes_from_clip(
     ctx: Context,
     track_index: int,
     clip_index: int,
+    target_id: str = None,
+    clip_id: str = None,
 ) -> str:
     """
     Remove all MIDI notes from a Session clip.
@@ -749,6 +710,12 @@ def clear_notes_from_clip(
     Parameters:
     - track_index: The index of the track containing the clip
     - clip_index: The index of the clip slot containing the clip
+    - target_id: Optional. The track's target_id from get_target_identity. When
+      given, Live refuses the write unless the track at track_index is still
+      that track (tracks shift when one is added, deleted or moved).
+    - clip_id: Optional. The clip's target_id from get_target_identity (or
+      get_notes). When given, Live refuses the write unless the clip at
+      clip_index is still that clip.
     """
     try:
         from .script_handshake import require_capability
@@ -757,10 +724,10 @@ def clear_notes_from_clip(
         if missing:
             return missing
         ableton = get_ableton_connection()
-        result = ableton.send_command("clear_notes_from_clip", {
+        result = ableton.send_command("clear_notes_from_clip", dict({
             "track_index": track_index,
             "clip_index": clip_index
-        })
+        }, **_identity_fields(target_id, clip_id)))
         return "Cleared {n} note(s) from clip '{name}' (track {t}, slot {c})".format(
             n=result.get("cleared_count", "?"),
             name=result.get("clip_name", "clip"),
@@ -773,29 +740,7 @@ def clear_notes_from_clip(
 
 
 @mcp.tool()
-def set_clip_name(ctx: Context, track_index: int, clip_index: int, name: str) -> str:
-    """
-    Set the name of a clip.
-
-    Parameters:
-    - track_index: The index of the track containing the clip
-    - clip_index: The index of the clip slot containing the clip
-    - name: The new name for the clip
-    """
-    try:
-        ableton = get_ableton_connection()
-        result = ableton.send_command("set_clip_name", {
-            "track_index": track_index,
-            "clip_index": clip_index,
-            "name": name
-        })
-        return f"Renamed clip at track {track_index}, slot {clip_index} to '{name}'"
-    except Exception as e:
-        logger.error(f"Error setting clip name: {str(e)}")
-        return f"Error setting clip name: {str(e)}"
-
-@mcp.tool()
-def set_arrangement_clip_name(ctx: Context, track_index: int, clip_index: int, name: str) -> str:
+def set_arrangement_clip_name(ctx: Context, track_index: int, clip_index: int, name: str, target_id: str = None, clip_id: str = None) -> str:
     """
     Set the name of a clip placed in the Arrangement timeline.
 
@@ -804,51 +749,43 @@ def set_arrangement_clip_name(ctx: Context, track_index: int, clip_index: int, n
     - clip_index: The index of the clip within track.arrangement_clips, in the
       same order returned by get_arrangement_clips (i.e. ordered by start_time)
     - name: The new name for the clip
+    - target_id: Optional. The track's target_id from get_target_identity. When
+      given, Live refuses the write unless the track at track_index is still
+      that track (tracks shift when one is added, deleted or moved).
+    - clip_id: Optional. The clip's target_id from get_arrangement_clips. When
+      given, Live refuses the write unless the clip at clip_index is still
+      that clip (arrangement indices shift when clips are added or moved).
     """
     try:
         ableton = get_ableton_connection()
-        result = ableton.send_command("set_arrangement_clip_name", {
+        result = ableton.send_command("set_arrangement_clip_name", dict({
             "track_index": track_index,
             "clip_index": clip_index,
             "name": name
-        })
-        return f"Renamed arrangement clip at track {track_index}, index {clip_index} to '{name}'"
+        }, **_identity_fields(target_id, clip_id)))
+        return f"Renamed arrangement clip at track {track_index}, index {clip_index} to '{result.get('name', name)}'"
     except Exception as e:
         logger.error(f"Error setting arrangement clip name: {str(e)}")
         return f"Error setting arrangement clip name: {str(e)}"
 
 @mcp.tool()
-def set_tempo(ctx: Context, tempo: float) -> str:
-    """
-    Set the tempo of the Ableton session.
-
-    Parameters:
-    - tempo: The new tempo in BPM
-    """
-    try:
-        ableton = get_ableton_connection()
-        result = ableton.send_command("set_tempo", {"tempo": tempo})
-        return f"Set tempo to {tempo} BPM"
-    except Exception as e:
-        logger.error(f"Error setting tempo: {str(e)}")
-        return f"Error setting tempo: {str(e)}"
-
-
-@mcp.tool()
-def load_instrument_or_effect(ctx: Context, track_index: int, uri: str) -> str:
+def load_instrument_or_effect(ctx: Context, track_index: int, uri: str, target_id: str = None) -> str:
     """
     Load an instrument or effect onto a track using its URI.
 
     Parameters:
     - track_index: The index of the track to load the instrument on
     - uri: The URI of the instrument or effect to load (e.g., 'query:Synths#Instrument%20Rack:Bass:FileId_5116')
+    - target_id: Optional. The track's target_id from get_target_identity. When
+      given, Live refuses the write unless the track at track_index is still
+      that track (tracks shift when one is added, deleted or moved).
     """
     try:
         ableton = get_ableton_connection()
-        result = ableton.send_command("load_browser_item", {
+        result = ableton.send_command("load_browser_item", dict({
             "track_index": track_index,
             "item_uri": uri
-        })
+        }, **_identity_fields(target_id)))
         
         # Check if the instrument was loaded successfully
         if result.get("loaded", False):
@@ -903,35 +840,6 @@ def stop_clip(ctx: Context, track_index: int, clip_index: int) -> str:
     except Exception as e:
         logger.error(f"Error stopping clip: {str(e)}")
         return f"Error stopping clip: {str(e)}"
-
-
-@mcp.tool()
-def delete_clip(ctx: Context, track_index: int, clip_index: int) -> str:
-    """
-    Delete the clip in the given clip slot, freeing it for reuse.
-
-    Use this before create_clip when you want to overwrite an existing clip
-    (create_clip itself refuses to write into an occupied slot).
-
-    Parameters:
-    - track_index: The index of the track containing the clip
-    - clip_index: The index of the clip slot to clear
-    """
-    try:
-        from .script_handshake import require_capability
-
-        missing = require_capability("delete_clip")
-        if missing:
-            return missing
-        ableton = get_ableton_connection()
-        result = ableton.send_command("delete_clip", {
-            "track_index": track_index,
-            "clip_index": clip_index,
-        })
-        return json.dumps(result, indent=2)
-    except Exception as e:
-        logger.error(f"Error deleting clip: {str(e)}")
-        return f"Error deleting clip: {str(e)}"
 
 
 @mcp.tool()
@@ -1067,7 +975,7 @@ def get_browser_items_at_path(ctx: Context, path: str) -> str:
             return f"Error getting browser items at path: {error_msg}"
 
 @mcp.tool()
-def load_drum_kit(ctx: Context, track_index: int, rack_uri: str, kit_path: str) -> str:
+def load_drum_kit(ctx: Context, track_index: int, rack_uri: str, kit_path: str, target_id: str = None) -> str:
     """
     Load a drum rack and then load a specific drum kit into it.
 
@@ -1075,15 +983,19 @@ def load_drum_kit(ctx: Context, track_index: int, rack_uri: str, kit_path: str) 
     - track_index: The index of the track to load on
     - rack_uri: The URI of the drum rack to load (e.g., 'Drums/Drum Rack')
     - kit_path: Path to the drum kit inside the browser (e.g., 'drums/acoustic/kit1')
+    - target_id: Optional. The track's target_id from get_target_identity. When
+      given, Live refuses the write unless the track at track_index is still
+      that track (tracks shift when one is added, deleted or moved).
     """
     try:
         ableton = get_ableton_connection()
+        identity = _identity_fields(target_id)
         
         # Step 1: Load the drum rack
-        result = ableton.send_command("load_browser_item", {
+        result = ableton.send_command("load_browser_item", dict({
             "track_index": track_index,
             "item_uri": rack_uri
-        })
+        }, **identity))
         
         if not result.get("loaded", False):
             return f"Failed to load drum rack with URI '{rack_uri}'"
@@ -1105,10 +1017,10 @@ def load_drum_kit(ctx: Context, track_index: int, rack_uri: str, kit_path: str) 
         
         # Step 4: Load the first loadable kit
         kit_uri = loadable_kits[0].get("uri")
-        load_result = ableton.send_command("load_browser_item", {
+        ableton.send_command("load_browser_item", dict({
             "track_index": track_index,
             "item_uri": kit_uri
-        })
+        }, **identity))
         
         return f"Loaded drum rack and kit '{loadable_kits[0].get('name')}' on track {track_index}"
     except Exception as e:
@@ -1185,6 +1097,8 @@ def duplicate_to_arrangement(
     track_index: int,
     clip_index: int,
     destination_time: float,
+    target_id: str = None,
+    clip_id: str = None,
 ) -> str:
     """
     Copy a Session-view clip into the Arrangement timeline.
@@ -1203,16 +1117,22 @@ def duplicate_to_arrangement(
     - clip_index:        Index of the clip slot in that track (Session view)
     - destination_time:  Beat position in the arrangement to place the clip
                          (e.g. 0.0 = start, 8.0 = bar 3 in 4/4)
+    - target_id: Optional. The track's target_id from get_target_identity. When
+      given, Live refuses the write unless the track at track_index is still
+      that track (tracks shift when one is added, deleted or moved).
+    - clip_id: Optional. The clip's target_id from get_target_identity (or
+      get_notes). When given, Live refuses the write unless the clip at
+      clip_index is still that clip.
     """
     try:
         ableton = get_ableton_connection()
         result = ableton.send_command(
             "duplicate_session_clip_to_arrangement",
-            {
+            dict({
                 "track_index": track_index,
                 "clip_index": clip_index,
                 "destination_time": destination_time
-            }
+            }, **_identity_fields(target_id, clip_id))
         )
         clip_name = result.get("clip_name", "clip")
         track_name = result.get("track_name", f"track {track_index}")
@@ -1260,6 +1180,11 @@ def create_locator(
     except Exception as e:
         logger.error(f"Error creating locator: {str(e)}")
         return f"Error creating locator: {str(e)}"
+
+
+from .integration_tools import register_tools as _register_integration_tools
+# Looked up at call time, so the connection can be replaced (tests do).
+_register_integration_tools(mcp, lambda: get_ableton_connection())
 
 
 @mcp.tool()
