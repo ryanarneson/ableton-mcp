@@ -1,0 +1,75 @@
+"""Offline checks of scripts/smoke_live.py's own logic, against a fake Live."""
+import importlib.util
+import pathlib
+
+from MCP_Server.remote_script_install import EXPECTED_REMOTE_SCRIPT_VERSION
+
+_SPEC = importlib.util.spec_from_file_location(
+    "smoke_live", pathlib.Path(__file__).parent.parent / "scripts" / "smoke_live.py")
+smoke_live = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(smoke_live)
+
+
+class FakeLive:
+    def __init__(self, version=EXPECTED_REMOTE_SCRIPT_VERSION, drop_notes=0, allow_delete=False):
+        self.version, self.drop_notes, self.allow_delete = version, drop_notes, allow_delete
+        self.notes, self.sent = [], []
+
+    def __call__(self, command, params=None):
+        params = params or {}
+        self.sent.append((command, params))
+        if command == "get_script_info":
+            return {"script_version": self.version, "capabilities": ["a"]}
+        if command == "get_session_info":
+            return {"tempo": 120.0, "track_count": 2, "return_track_count": 1}
+        if command == "get_tracks_overview":
+            return {"tracks": [{}, {}]}
+        if command == "get_transport":
+            return {"is_playing": False}
+        if command == "get_target_identity":
+            return {"target_id": "t1"}
+        if command == "edit_structure" and params["action"] == "create_track":
+            return {"track_index": 2, "target_id": "t9", "name": params["name"]}
+        if command == "edit_structure" and params["action"] == "delete_track":
+            if not self.allow_delete:
+                raise RuntimeError("Safety policy refuses delete")
+            return {"deleted": True}
+        if command == "add_notes_to_clip":
+            self.notes = params["notes"][self.drop_notes:]
+            return {}
+        if command == "get_clip_notes":
+            return {"notes": self.notes}
+        raise AssertionError(command)
+
+
+def _run(live, write):
+    smoke = smoke_live.Smoke(live)
+    smoke.read_checks()
+    if write:
+        smoke.write_checks()
+    return smoke
+
+
+def test_read_only_run_sends_no_writes():
+    live = FakeLive()
+    assert _run(live, write=False).failures == 0
+    assert all(command.startswith("get_") for command, _ in live.sent)
+
+
+def test_version_mismatch_fails():
+    assert _run(FakeLive(version="1.0.0"), write=False).failures == 1
+
+
+def test_write_run_passes_and_refused_delete_is_not_a_failure(capsys):
+    assert _run(FakeLive(), write=True).failures == 0
+    assert "NOT deleted" in capsys.readouterr().out
+
+
+def test_dropped_note_fails_the_round_trip():
+    assert _run(FakeLive(drop_notes=1), write=True).failures == 1
+
+
+def test_delete_targets_the_created_track():
+    live = FakeLive(allow_delete=True)
+    assert _run(live, write=True).failures == 0
+    assert live.sent[-1] == ("edit_structure", {"action": "delete_track", "track_index": 2, "target_id": "t9"})
