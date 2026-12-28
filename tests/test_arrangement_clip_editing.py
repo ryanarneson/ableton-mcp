@@ -571,3 +571,30 @@ def test_create_audio_counts_as_structure(texture, policy):
     policy({"allow": {"structure": False}})
     with pytest.raises(RuntimeError, match="safety_refused"):
         edit(inst, track, "create_audio", file_path=FILE, start_time=16.0)
+
+
+def test_a_playhead_move_that_lands_after_the_edit_is_also_put_back(arrangement):
+    """Seen on Live 12.4.1: creating a clip moves the playhead to the clip's
+    start a moment after the call returns, so putting it back at once is undone."""
+    inst, track = arrangement
+    index = inst._song.tracks.index(track)
+    response = inst._execute_command({"type": "edit_arrangement_clip", "params": {
+        "action": "create", "track_index": index, "target_id": inst._identity_for(track), "start_time": 200.0, "length": 4.0}})
+    assert not isinstance(response, dict), "the command has to stay open for a tick to see the late move"
+    inst._song.current_song_time = 200.0                  # Live's own move lands now
+    result = None
+    for _ in range(response.max_ticks + 1):
+        result = response.poll()
+        if isinstance(result, dict):
+            break
+    response.close()
+    assert result["start_time"] == 200.0 and inst._song.current_song_time == 60.0
+
+
+def test_an_edit_while_the_song_plays_answers_at_once(arrangement):
+    inst, track = arrangement
+    inst._song.is_playing = True
+    index = inst._song.tracks.index(track)
+    response = inst._execute_command({"type": "edit_arrangement_clip", "params": {
+        "action": "create", "track_index": index, "target_id": inst._identity_for(track), "start_time": 200.0, "length": 4.0}})
+    assert isinstance(response, dict) and response["status"] == "success"

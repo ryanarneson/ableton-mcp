@@ -46,7 +46,7 @@ ExpectedClass = Annotated[Optional[str], Field(description="Optional extra check
 
 # Tools that are carried out by this server through many script commands,
 # rather than being one script command of the same name.
-SERVER_SIDE_TOOLS = frozenset(("audit_session", "build_session"))
+SERVER_SIDE_TOOLS = frozenset(("audit_session", "build_session", "measure_levels", "stage_levels"))
 
 DESCRIPTIONS = {
     "get_transport": "Read transport and runtime-supported song settings. Unsupported properties return null with an explanation. No version assumption.",
@@ -58,6 +58,21 @@ DESCRIPTIONS = {
     "search_browser": "Bounded yielding browser search. Returns the truncation reason and unavailable categories; does not load anything. A large library can hit the time limit before finding a match: narrow with category, or browse with get_browser_items_at_path.",
     "get_notes": "Read bounded notes and stable note IDs from an explicitly addressed MIDI clip. Returns the clip's target_id for guarded edits. Give from_time/time_span (beats) or from_pitch/pitch_span to read only the notes that start in that range, which is much smaller on a long clip. Requires extended host API.",
     "get_changes": "What changed in the Live set since you last looked, so you need not re-read everything. Call once without since to get a cursor; later calls with since=<cursor> return the events after it (tempo, playback, tracks added or removed, track name/mute/solo/arm/volume/pan/devices, clips added, removed, renamed or edited) and a new cursor. Events carry indices as they were at the time, and near_command=true when they happened during a write made through these tools or within half a second after it (a hint that the change was yours, not the user's). Repeated moves of one control are merged into its latest value. dropped=true means older events were lost and a full re-read is needed. Reading does not consume events.",
+    "watch_meters": (
+        "Keep the highest meter reading of each track while you play the set yourself. action start begins a "
+        "watch (all tracks, returns and the master that have audio, or only those in tracks); read returns each "
+        "track's peak since the start as left_db, right_db and peak_db in dBFS, at the track's output after its "
+        "devices and fader; reset=true with read starts the count again; stop reads and ends the watch. Meters "
+        "only move while Live plays. The range is -70 to +6 dBFS: a track that stayed quieter has peak_db null "
+        "and below_floor true. This is Live's peak meter, not a true-peak or loudness measurement. To play a "
+        "stretch and measure it in one call, use measure_levels."),
+    "measure_levels": (
+        "Play the Arrangement for a number of seconds and report the highest level each track reached. Starts "
+        "playback from beat start (or the playhead), waits, stops, and puts the playhead back; refuses while Live "
+        "is already playing. The sound goes to the speakers as usual. Each track reports left_db, right_db and "
+        "peak_db in dBFS at its output, after its devices and fader, from -70 to +6; quieter is peak_db null. "
+        "Give tracks to measure only some. The call takes as long as seconds (at most 300). Needs playback to "
+        "be allowed by the safety policy."),
     "modify_notes": "Modify notes in place by note_id, preserving extended metadata. All edits preflight before any is applied; stale IDs and unsupported hosts fail closed. Never replaces clips or envelopes.",
     "get_device_chain": "Read bounded nested devices/parameters/rack chains and identities. Paths alternate device/chain indices; use the returned IDs for writes.",
     "set_device_parameter_value": "Guarded parameter write. Give exactly one of value or display_value. Discovery/conversion never changes parameters; ambiguous display mappings fail.",
@@ -122,6 +137,16 @@ DESCRIPTIONS = {
         "checked: automation is only read while Live is stopped), manual (steps the spec lists for a person) and "
         "not_in_spec (tracks in Live the spec does not name). Reading automation moves the playhead and puts it "
         "back. A spec with a mistake is refused with every mistake listed, before Live is contacted."),
+    "stage_levels": (
+        "Compare the peak each track reaches with the level target its session spec gives it (a track's level: "
+        "{peak_db} and the spec's measure window; docs/session-spec.md). Give exactly one of spec_path or spec. "
+        "It plays the measure window, so the set is heard and the call takes that long; it refuses while Live "
+        "is playing and puts the playhead back. With apply=true each track that is off by more than the "
+        "tolerance has its gain device (a Utility named Level unless the spec says otherwise) turned by the "
+        "difference, and the window is played once more to confirm. Reports per track: target_db, found_db, "
+        "off_by_db and status ok, set, off, silent (nothing sounded), stuck (with the reason) or missing. "
+        "A level that does not follow its gain is reported, not chased. audit_session and build_session do not "
+        "measure levels."),
     "build_session": (
         "Make the open Live set match a session spec (docs/session-spec.md), then check it. Give exactly one of "
         "spec_path or spec, as for audit_session; run audit_session first to see what would change. Things are "
@@ -422,6 +447,37 @@ def register_tools(mcp, get_connection):
     ) -> str:
         return await send("get_changes", since=since, limit=limit)
 
+    MeterTracks = Annotated[Optional[list[dict[str, Any]]], Field(
+        description="Tracks to measure, each {\"track_index\": n, \"track_type\": \"track\"|\"return\"|\"master\"}. Omit for every track with audio.")]
+
+    @tool
+    async def watch_meters(
+        action: Annotated[Literal["start", "read", "stop"], Field(description="start a watch, read the peaks so far, or stop (which also reads).")],
+        tracks: MeterTracks = None,
+        reset: Annotated[Optional[bool], Field(description="With read: start the count again after reading.")] = None,
+    ) -> str:
+        return await send("watch_meters", action=action, tracks=tracks, reset=reset)
+
+    @tool
+    async def measure_levels(
+        seconds: Annotated[float, Field(description="How long to play, in seconds: above 0, at most 300.")],
+        start: Annotated[Optional[float], Field(description="Beat to play from. Omit to play from the playhead.")] = None,
+        tracks: MeterTracks = None,
+    ) -> str:
+        from . import level_meter
+        from .script_handshake import require_capability
+        connection = get_connection()
+        missing = require_capability("watch_meters")
+        if missing:
+            raise ToolError(missing)
+        try:
+            report = await asyncio.to_thread(level_meter.measure, connection.send_command, seconds, start, tracks)
+            return json.dumps(report, allow_nan=False)
+        except level_meter.Refused as error:
+            raise ToolError(str(error) + ". Nothing in Live was touched.") from None
+        except Exception as error:
+            raise ToolError(str(error)) from error
+
     @tool
     async def modify_notes(
         track_index: RegularTrackIndex,
@@ -611,7 +667,7 @@ def register_tools(mcp, get_connection):
         return await send("find_plugins", names=names)
 
     # ── session specs ────────────────────────────────────────────────────────
-    async def run_session(action, spec_path, spec) -> str:
+    async def run_session(action, spec_path, spec, needs=("batch", "get_structure", "write_automation", "edit_device", "find_plugins")) -> str:
         from . import session_builder
         if (spec_path is None) == (spec is None):
             raise ToolError("Give exactly one of spec_path or spec; nothing was sent.")
@@ -621,7 +677,7 @@ def register_tools(mcp, get_connection):
             raise ToolError(str(error) + ". Nothing was sent to Live.") from None
         from .script_handshake import require_capability
         connection = get_connection()
-        for needed in ("batch", "get_structure", "write_automation", "edit_device", "find_plugins"):
+        for needed in needs:
             missing = require_capability(needed)
             if missing:
                 raise ToolError(missing)
@@ -645,6 +701,15 @@ def register_tools(mcp, get_connection):
     async def build_session(spec_path: SpecPath = None, spec: SpecObject = None) -> str:
         from . import session_builder
         return await run_session(session_builder.build, spec_path, spec)
+
+    @tool
+    async def stage_levels(
+        spec_path: SpecPath = None, spec: SpecObject = None,
+        apply: Annotated[Optional[bool], Field(description="true turns the gain devices to reach the targets; omitted or false only measures.")] = None,
+    ) -> str:
+        from . import session_builder
+        return await run_session(lambda parsed, send_command: session_builder.levels(parsed, send_command, apply=bool(apply)),
+                                 spec_path, spec, needs=("batch", "get_structure", "watch_meters"))
 
     # ── clip properties ──────────────────────────────────────────────────────
     @tool
