@@ -44,6 +44,10 @@ DevicePath = Annotated[list[int], Field(description=(
 DeviceId = Annotated[str, Field(description="The device's target_id from get_device_chain or get_rack.")]
 ExpectedClass = Annotated[Optional[str], Field(description="Optional extra check: fail if the device's class_name is not exactly this.")]
 
+# Tools that are carried out by this server through many script commands,
+# rather than being one script command of the same name.
+SERVER_SIDE_TOOLS = frozenset(("audit_session", "build_session"))
+
 DESCRIPTIONS = {
     "get_transport": "Read transport and runtime-supported song settings. Unsupported properties return null with an explanation. No version assumption.",
     "set_song_settings": "Validated song settings. Every property given is preflighted before any is written. Loop/warp and recording writes are excluded. Give at least one setting.",
@@ -109,6 +113,27 @@ DESCRIPTIONS = {
         "edit_arrangement_clip trim. For the same reason warp cannot be switched there, and an unwarped clip "
         "(which gets longer when pitched down: an octave doubles it) is pitched down only if the longer clip "
         "still fits before the next one."),
+    "audit_session": (
+        "Compare the open Live set with a session spec and change nothing. A spec is a JSON object naming the "
+        "tracks, returns, devices, settings, sends, locators and automation a session should have "
+        "(docs/session-spec.md). Give exactly one of spec_path (a file on the machine running this server) or "
+        "spec (the object itself). Returns complete (true when nothing differs), differences (where, field, "
+        "wanted, found, fixable, and a reason when it cannot be fixed from here), skipped (what could not be "
+        "checked: automation is only read while Live is stopped), manual (steps the spec lists for a person) and "
+        "not_in_spec (tracks in Live the spec does not name). Reading automation moves the playhead and puts it "
+        "back. A spec with a mistake is refused with every mistake listed, before Live is contacted."),
+    "build_session": (
+        "Make the open Live set match a session spec (docs/session-spec.md), then check it. Give exactly one of "
+        "spec_path or spec, as for audit_session; run audit_session first to see what would change. Things are "
+        "found by name: a track, return or device that is already there is kept and only settings that differ "
+        "are written, so building twice writes nothing the second time and a build that stopped part way is "
+        "continued by calling this again. Nothing is deleted and tracks the spec does not name are left alone. "
+        "Before the first write it checks that playback is stopped, that names are not ambiguous and that every "
+        "third-party plugin to be loaded is installed; otherwise it refuses and writes nothing. Writes go in "
+        "batches (one undo step each) in this order: tempo, tracks and returns, devices, settings, locators, "
+        "automation. Returns the audit_session report plus applied (what was done) and failed (where Live "
+        "refused a step, if it did; later steps were not run). Timeline automation needs one empty Session slot "
+        "on each automated track. A large spec can take a minute or more."),
     "find_plugins": (
         "Check which third-party plugins are installed on the machine running Live, before building anything "
         "that needs them. Give up to 64 names; each is reported found or not, with where it sits in the "
@@ -117,7 +142,7 @@ DESCRIPTIONS = {
         "plugin list was read (complete=true). A name that is not found comes with similar: installed plugins "
         "whose name contains it or is contained in it, as a hint only (asking for 'FabFilter Pro-R' when "
         "'FabFilter Pro-R 2' is installed). This cannot install or license a plugin."),
-    "get_structure": "Read bounded tracks/scenes with stable target IDs. Read slot/clip identities using get_target_identity.",
+    "get_structure": "Read bounded tracks, return tracks and scenes with stable target IDs; each track has its kind (midi or audio) and color_index. Read slot/clip identities using get_target_identity.",
     "edit_arrangement_clip": (
         "Edit clips on the Arrangement timeline of one regular track, chosen by action. All times are beats from "
         "the start of the song. Every action needs track_index and the track's target_id; every action except "
@@ -136,7 +161,7 @@ DESCRIPTIONS = {
     "edit_structure": "Guarded structural edit, chosen by action. Track actions need track_index and target_id; scene actions need scene_index and scene_id; clip actions need the track fields plus clip_index and clip_id. duplicate_clip also needs destination_index and destination_slot_id for an empty slot. create_track and create_scene append only; create_track with kind return adds a return track (track_type return in the result). Deletion is disabled by default in the safety policy. No arbitrary LOM properties.",
     "get_track_routing": "Read current/available audio or MIDI routing names. Unsupported routes are reported explicitly.",
     "set_track_routing": "Guarded routing edit using exact available names from get_track_routing. monitoring sets the track's monitor switch to in, auto or off. Change a type and its dependent channel in separate calls with a read in between; unsafe compound requests fail before any write.",
-    "get_mixer_state": "Read one track/return/master mixer and its target_id. Pan and dB displays are separate; silence is JSON null plus silence=true.",
+    "get_mixer_state": "Read one track/return/master mixer and its target_id. Pan and dB displays are separate; silence is JSON null plus silence=true. A parameter with timeline automation carries automation: playing or overridden; its value is the automated one at the playhead.",
     "fire_scene": "Launch a scene, identified by scene_index and scene_id from get_structure. Launch follows Live's quantization, so the result is fire_requested, not proof that clips are playing yet.",
     "undo": "Undo the last step in Live's undo history. That history is shared: the last step may be an edit the user made by hand, not one made through these tools, and Live does not say which. Fails when there is nothing to undo. Re-read anything you rely on afterwards; target IDs of undone objects go stale.",
     "redo": "Redo the step most recently undone in Live's undo history, whoever undid it (these tools or the user). Fails when there is nothing to redo.",
@@ -164,7 +189,9 @@ DESCRIPTIONS = {
         "'440 Hz'). Live draws straight lines between points; a point's optional curve (hold, sqrt, squared, log) "
         "shapes the stretch to the next point using curve_points straight pieces, and two points at one time make "
         "a jump. Writing replaces that parameter's automation between the first and last point and leaves the "
-        "rest. Arrangement writes need one empty Session slot on the track for a moment, put back any clips they "
+        "rest. On the Arrangement the automation stops just short of the last point: from there on the "
+        "parameter reads as it did before, so to keep a value, end with a second point of that value at the "
+        "time it should be held to. Arrangement writes need one empty Session slot on the track for a moment, put back any clips they "
         "cross, and return the playhead. Return and master tracks cannot be automated this way (they have no "
         "clips). action clear removes a Session clip's envelope and counts as deletion; Arrangement automation "
         "cannot be removed, only written over."),
@@ -172,9 +199,14 @@ DESCRIPTIONS = {
         "Read automation for one parameter (named as in write_automation). location session returns the "
         "envelope's points of the Session clip in clip_index, or its values at times. location arrangement needs "
         "times (up to 32): Live cannot list timeline automation, so each time is read by moving the playhead "
-        "there while stopped and putting it back. Times are beats or clock strings. automated says whether the "
-        "parameter has timeline automation at all."),
-    "set_track_mixer": "Guarded mixer edit. Give volume (parameter units) or volume_db, not both. Every field is preflighted; failures report rollback status.",
+        "there while stopped and putting it back. Live will not move the playhead past the end of the song, so a "
+        "time out there is refused. Times are beats or clock strings. automated says whether the parameter has "
+        "timeline automation at all."),
+    "set_track_mixer": (
+        "Guarded mixer edit. Give volume (parameter units) or volume_db, not both. A send level is parameter units "
+        "or text such as '-12 dB'. Every field is preflighted; failures report rollback status. A value written to "
+        "a parameter that has automation switches that automation off in Live: get_mixer_state marks such a "
+        "parameter with automation."),
 }
 
 
@@ -578,6 +610,42 @@ def register_tools(mcp, get_connection):
     ) -> str:
         return await send("find_plugins", names=names)
 
+    # ── session specs ────────────────────────────────────────────────────────
+    async def run_session(action, spec_path, spec) -> str:
+        from . import session_builder
+        if (spec_path is None) == (spec is None):
+            raise ToolError("Give exactly one of spec_path or spec; nothing was sent.")
+        try:
+            parsed = session_builder.load_spec(spec_path) if spec is None else session_builder.parse_spec(spec)
+        except session_builder.SpecError as error:
+            raise ToolError(str(error) + ". Nothing was sent to Live.") from None
+        from .script_handshake import require_capability
+        connection = get_connection()
+        for needed in ("batch", "get_structure", "write_automation", "edit_device", "find_plugins"):
+            missing = require_capability(needed)
+            if missing:
+                raise ToolError(missing)
+        try:
+            report = await asyncio.to_thread(action, parsed, connection.send_command)
+            return json.dumps(report, allow_nan=False)
+        except session_builder.Refused as error:
+            raise ToolError(str(error)) from None
+        except Exception as error:
+            raise ToolError(str(error)) from error
+
+    SpecPath = Annotated[Optional[str], Field(description="Path of a spec file (JSON) on the machine running this server. Not with spec.")]
+    SpecObject = Annotated[Optional[dict[str, Any]], Field(description="The spec itself, as an object. Not with spec_path.")]
+
+    @tool
+    async def audit_session(spec_path: SpecPath = None, spec: SpecObject = None) -> str:
+        from . import session_builder
+        return await run_session(session_builder.audit, spec_path, spec)
+
+    @tool
+    async def build_session(spec_path: SpecPath = None, spec: SpecObject = None) -> str:
+        from . import session_builder
+        return await run_session(session_builder.build, spec_path, spec)
+
     # ── clip properties ──────────────────────────────────────────────────────
     @tool
     async def get_clip_properties(
@@ -805,7 +873,9 @@ def register_tools(mcp, get_connection):
         volume: Annotated[Optional[float], Field(description="Fader in parameter units (0..1; 0.85 is 0 dB).")] = None,
         volume_db: Annotated[Optional[Union[float, Literal["silence"]]], Field(description="Fader in dB, or 'silence' for -inf.")] = None,
         panning: Annotated[Optional[float], Field(description="-1 (left) .. 1 (right).")] = None,
-        sends: Annotated[Optional[dict[str, float]], Field(description="Send levels keyed by send index as a string, e.g. {'0': 0.5}.")] = None,
+        sends: Annotated[Optional[dict[str, Union[float, str]]], Field(description=(
+            "Send levels keyed by send index as a string: parameter units, e.g. {'0': 0.5}, or a level as the send "
+            "shows it, e.g. {'0': '-12 dB'} or {'0': '-inf dB'}."))] = None,
         mute: Optional[bool] = None,
         solo: Optional[bool] = None,
         arm: Optional[bool] = None,

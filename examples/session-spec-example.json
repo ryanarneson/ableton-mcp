@@ -1,0 +1,40 @@
+{
+  "name": "Example: two voices into a bus",
+  "note": "Every 'note' is ignored by the builder. Check this file with: ableton-mcp-session check examples/session-spec-example.json",
+  "tempo": 60,
+  "returns": [
+    {"name": "Hall", "color_index": 20, "volume_db": -3,
+     "devices": [{"device": "Reverb", "parameters": {"Dry/Wet": "100 %"}}]}
+  ],
+  "tracks": [
+    {"name": "Drone Bus", "kind": "audio", "color_index": 30, "volume_db": -6, "monitoring": "in",
+     "devices": [
+       {"device": "Utility", "name": "Trim", "parameters": {"Output": "-6 dB"}},
+       {"device": "Compressor", "name": "Duck", "parameters": {"Threshold": "-20 dB"},
+        "sidechain": {"from": "Voice", "channel": "Post FX"}}
+     ]},
+    {"name": "Drone", "kind": "midi", "output": "Drone Bus", "sends": {"Hall": "-12 dB"},
+     "devices": [{"device": "Wavetable"}, {"device": "EQ Eight", "name": "Tilt"}]},
+    {"name": "Voice", "kind": "audio", "output": "Drone Bus", "panning": 0.2, "sends": {"Hall": "-18 dB"}}
+  ],
+  "locators": [{"time": "0:00", "name": "Start"}],
+  "state_table": {
+    "note": "One row per parameter, one value per state. null means 'as in the state before'.",
+    "states": [
+      {"name": "Dark", "time": "0:00"},
+      {"name": "Rise", "time": "1:00", "fade": "0:30"},
+      {"name": "Leave", "time": "3:00", "fade": "0:45"}
+    ],
+    "end": "4:00",
+    "locators": true,
+    "rows": [
+      {"track": "Drone Bus", "parameter": "volume", "values": ["-inf dB", "-6 dB", "-inf dB"], "curve": "sqrt"},
+      {"track": "Drone", "parameter": {"send": "Hall"}, "values": ["-12 dB", null, "-3 dB"]},
+      {"track": "Drone Bus", "parameter": {"device": "Trim", "parameter": "Output"}, "values": ["0 dB", "-3 dB", null]}
+    ]
+  },
+  "manual": [
+    "Choose the Wavetable sound on Drone by ear",
+    "Map the Duck threshold to a macro if you want it on a controller"
+  ]
+}

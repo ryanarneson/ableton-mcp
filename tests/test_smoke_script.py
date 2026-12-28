@@ -16,7 +16,7 @@ class FakeLive:
         self.kept_color = kept_color
         self.notes, self.sent = [], []
         self.batch_fails = self.silent = self.ignores_scope = self.clips_stay_put = False
-        self.flat_automation = self.keeps_old_name = False
+        self.flat_automation = self.keeps_old_name = self.old_structure = False
         self.arrangement = None
 
     def __call__(self, command, params=None):
@@ -29,7 +29,12 @@ class FakeLive:
         if command == "get_tracks_overview":
             return {"tracks": [{}, {}]}
         if command == "get_transport":
-            return {"is_playing": False}
+            return {"is_playing": False, "tempo": 120.0}
+        if command == "get_structure":
+            tracks = [{"name": "Bass", "track_index": 0, "track_type": "track", "target_id": "a", "kind": "midi", "color_index": 1}]
+            return {"tracks": tracks, "scenes": []} if self.old_structure else {"tracks": tracks, "returns": [], "scenes": []}
+        if command == "get_locators":
+            return {"locators": []}
         if command == "get_target_identity":
             return {"target_id": "t1"}
         if command == "edit_structure" and params["action"] == "create_track":
@@ -47,8 +52,8 @@ class FakeLive:
             if self.batch_fails:
                 return {"ok": False, "completed": 0, "failed_index": 0, "results": []}
             return {"ok": True, "completed": len(params["operations"]), "failed_index": None,
-                    "results": [{"status": "ok", "result": self(item["command"], item["params"])}
-                                for item in params["operations"]]}
+                    "results": [{"index": index, "status": "ok", "result": self(item["command"], item["params"])}
+                                for index, item in enumerate(params["operations"])]}
         if command == "get_changes":
             if "since" not in params:
                 return {"baseline": True, "events": [], "cursor": 7, "dropped": False}
@@ -109,6 +114,12 @@ def test_read_only_run_sends_no_writes():
 def test_a_failing_batch_fails_the_run():
     live = FakeLive()
     live.batch_fails = True
+    assert _run(live, write=False).failures == 2          # the batch check, and the spec audit that reads in batches
+
+
+def test_a_script_too_old_for_the_session_builder_fails_the_run():
+    live = FakeLive()
+    live.old_structure = True
     assert _run(live, write=False).failures == 1
 
 

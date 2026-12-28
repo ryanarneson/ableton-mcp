@@ -1,0 +1,1100 @@
+"""Build a Live session from a spec, check it against the spec, or only audit it.
+
+A spec is a JSON object describing tracks, returns, devices, settings, sends,
+locators and automation (docs/session-spec.md). build() reads the open set,
+writes only what differs, and reads again to confirm. Things are found by
+name, so running a build twice writes nothing the second time, and a build
+that stopped part way is continued by running it again. Nothing is ever
+deleted, and tracks the spec does not name are left alone.
+
+Everything goes through one callable, send(command, params), which is the
+Remote Script connection. Reads and writes travel in batches because a single
+command costs Live a few hundred milliseconds.
+"""
+import argparse
+import json
+import math
+import re
+import sys
+
+BATCH = 32
+AUTOMATION_BATCH = 8
+AUTOMATION_SAMPLES = 8
+PHASES = ("song", "structure", "devices", "settings", "locators", "automation")
+CURVES = ("linear", "hold", "sqrt", "squared", "log")
+MONITORING = ("in", "auto", "off")
+KINDS = ("midi", "audio")
+
+
+class SpecError(ValueError):
+    """The spec is wrong. problems lists every fault found, each with its place."""
+    def __init__(self, problems):
+        self.problems = list(problems)
+        ValueError.__init__(self, "The session spec has %d problem(s): %s" % (len(self.problems), "; ".join(self.problems)))
+
+
+class Refused(RuntimeError):
+    """The spec is fine but cannot be applied to this set. Nothing was written."""
+    def __init__(self, problems):
+        self.problems = list(problems)
+        RuntimeError.__init__(self, "Nothing was written. " + "; ".join(self.problems))
+
+
+class _From:
+    """A value taken from the result of an earlier command of the same fix."""
+    def __init__(self, back, field):
+        self.back, self.field = back, field
+
+
+class _StepFailed(Exception):
+    def __init__(self, where, message):
+        Exception.__init__(self, message)
+        self.where, self.message = where, message
+
+
+# ── times and display text ───────────────────────────────────────────────────
+
+def clock_seconds(text):
+    """'m:ss', 'm:ss.f' or 'h:mm:ss' as seconds."""
+    parts = text.strip().split(":")
+    if not 2 <= len(parts) <= 3 or any(not part for part in parts):
+        raise ValueError("'%s' is not a time; use beats as a number or a clock string such as '12:30'" % text)
+    try:
+        whole, seconds = [int(part) for part in parts[:-1]], float(parts[-1])
+    except ValueError:
+        raise ValueError("'%s' is not a time; use beats as a number or a clock string such as '12:30'" % text)
+    if any(value < 0 for value in whole) or not 0 <= seconds < 60 or (len(whole) == 2 and whole[1] >= 60):
+        raise ValueError("'%s' is not a time; minutes and seconds run from 0 to 59" % text)
+    return seconds + 60 * whole[-1] + (3600 * whole[0] if len(whole) == 2 else 0)
+
+
+def beats(time, tempo):
+    """A spec time as beats: a number is beats already, a string is a clock time at this tempo."""
+    if isinstance(time, bool) or not isinstance(time, (int, float, str)):
+        raise ValueError("a time is beats as a number or a clock string such as '12:30'")
+    if isinstance(time, str):
+        return clock_seconds(time) * tempo / 60.0
+    if not math.isfinite(time) or time < 0:
+        raise ValueError("a time in beats is a number from 0 up")
+    return float(time)
+
+
+_DISPLAY = re.compile(r"\s*(-?inf|[-+]?(?:\d+(?:\.\d+)?|\.\d+))\s*([A-Za-z%°]*)\s*")
+_SCALES = {"khz": (1000.0, "hz"), "ms": (0.001, "s")}
+
+
+def _display_number(text):
+    match = _DISPLAY.fullmatch(text) if isinstance(text, str) else None
+    if not match:
+        return None
+    scale, unit = _SCALES.get(match.group(2).lower(), (1.0, match.group(2).lower()))
+    return float(match.group(1)) * scale, unit
+
+
+def same_display(wanted, found):
+    """Whether two display texts say the same thing: '-6 dB' and '-6.0 dB' do."""
+    if not isinstance(found, str):
+        return False
+    a, b = _display_number(wanted), _display_number(found)
+    if a and b:
+        if a[1] != b[1]:
+            return False
+        if math.isinf(a[0]) or math.isinf(b[0]):
+            return a[0] == b[0]
+        return abs(a[0] - b[0]) <= max(0.051, 0.011 * abs(a[0]))
+    return wanted.strip().lower() == found.strip().lower()
+
+
+def _close(a, b, span=1.0):
+    return isinstance(b, (int, float)) and not isinstance(b, bool) and abs(float(a) - float(b)) <= 1e-3 * max(1.0, span)
+
+
+# ── the spec ─────────────────────────────────────────────────────────────────
+
+class _Check:
+    """Collects every fault in a spec, each with the place it was found."""
+    def __init__(self):
+        self.problems = []
+
+    def bad(self, where, message):
+        self.problems.append("%s: %s" % (where, message))
+
+    def keys(self, value, where, allowed, required=()):
+        if not isinstance(value, dict):
+            self.bad(where, "must be an object")
+            return False
+        for key in value:
+            if key not in allowed and key != "note":
+                self.bad("%s.%s" % (where, key) if where else key, "is not a known field")
+        for key in required:
+            if key not in value:
+                self.bad("%s.%s" % (where, key) if where else key, "is required")
+        return True
+
+    def text(self, value, where):
+        if not isinstance(value, str) or not value.strip() or len(value) > 256:
+            self.bad(where, "must be a non-empty string")
+            return False
+        return True
+
+    def number(self, value, where, low=None, high=None):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            self.bad(where, "must be a number")
+            return False
+        if (low is not None and value < low) or (high is not None and value > high):
+            self.bad(where, "must be between %s and %s" % (low, high))
+            return False
+        return True
+
+    def level(self, value, where):
+        """A number in parameter units, or text as Live shows it."""
+        if isinstance(value, str):
+            return self.text(value, where)
+        return self.number(value, where)
+
+    def time(self, value, where, tempo):
+        try:
+            return beats(value, tempo)
+        except ValueError as error:
+            self.bad(where, str(error))
+            return None
+
+    def items(self, value, where):
+        if not isinstance(value, list):
+            self.bad(where, "must be a list")
+            return []
+        return list(enumerate(value))
+
+
+def _check_device(check, device, where):
+    if not check.keys(device, where, ("device", "plugin", "name", "parameters", "properties", "sidechain")):
+        return
+    if ("device" in device) == ("plugin" in device):
+        check.bad(where, "needs exactly one of device (one of Live's own, by name) or plugin (a third-party plugin, by name)")
+    for key in ("device", "plugin", "name"):
+        if key in device:
+            check.text(device[key], "%s.%s" % (where, key))
+    for key, value in (device.get("parameters") or {}).items() if isinstance(device.get("parameters", {}), dict) else ():
+        check.level(value, "%s.parameters.%s" % (where, key))
+    for key in ("parameters", "properties"):
+        if not isinstance(device.get(key, {}), dict):
+            check.bad("%s.%s" % (where, key), "must be an object of name: value")
+    for key, value in (device.get("properties") or {}).items() if isinstance(device.get("properties", {}), dict) else ():
+        if not isinstance(value, (bool, int, float, str)):
+            check.bad("%s.properties.%s" % (where, key), "must be true, false, a number or the name of an option")
+    if "sidechain" in device:
+        side, place = device["sidechain"], where + ".sidechain"
+        if check.keys(side, place, ("from", "channel", "on"), ("from",)):
+            for key in ("from", "channel"):
+                if key in side:
+                    check.text(side[key], "%s.%s" % (place, key))
+            if not isinstance(side.get("on", True), bool):
+                check.bad(place + ".on", "must be true or false")
+
+
+def _check_track(check, track, where, section):
+    allowed = {"tracks": ("name", "kind", "color_index", "volume_db", "panning", "mute", "output", "input", "monitoring", "sends", "devices"),
+               "returns": ("name", "color_index", "volume_db", "panning", "mute", "devices"),
+               "master": ("volume_db", "panning", "devices")}[section]
+    required = {"tracks": ("name", "kind"), "returns": ("name",), "master": ()}[section]
+    if not check.keys(track, where, allowed, required):
+        return
+    if "name" in track:
+        check.text(track["name"], where + ".name")
+    if "kind" in track and track["kind"] not in KINDS:
+        check.bad(where + ".kind", "must be midi or audio")
+    if "color_index" in track and (isinstance(track["color_index"], bool) or not isinstance(track["color_index"], int)
+                                   or not 0 <= track["color_index"] <= 69):
+        check.bad(where + ".color_index", "must be a whole number from 0 to 69 (Live's palette)")
+    if "volume_db" in track and track["volume_db"] != "-inf":
+        if isinstance(track["volume_db"], str):
+            check.bad(where + ".volume_db", "must be a number of dB, or \"-inf\" for silence")
+        else:
+            check.number(track["volume_db"], where + ".volume_db")
+    if "panning" in track:
+        check.number(track["panning"], where + ".panning", -1, 1)
+    if "mute" in track and not isinstance(track["mute"], bool):
+        check.bad(where + ".mute", "must be true or false")
+    for key in ("output", "input"):
+        if key in track:
+            check.text(track[key], "%s.%s" % (where, key))
+    if "monitoring" in track and track["monitoring"] not in MONITORING:
+        check.bad(where + ".monitoring", "must be in, auto or off")
+    if "sends" in track:
+        if not isinstance(track["sends"], dict):
+            check.bad(where + ".sends", "must be an object of return name: level")
+        else:
+            for name, value in track["sends"].items():
+                place = "%s.sends.%s" % (where, name)
+                if isinstance(value, str):
+                    if _display_number(value) is None or _display_number(value)[1] != "db":
+                        check.bad(place, "must be a level such as \"-12 dB\" or \"-inf dB\", or a number from 0 to 1")
+                else:
+                    check.number(value, place, 0, 1)
+    for index, device in check.items(track.get("devices", []), where + ".devices"):
+        _check_device(check, device, "%s.devices[%d]" % (where, index))
+
+
+def _check_parameter(check, parameter, where):
+    if parameter in ("volume", "panning"):
+        return
+    if isinstance(parameter, dict) and set(parameter) == {"send"} and isinstance(parameter["send"], str):
+        return
+    if (isinstance(parameter, dict) and set(parameter) == {"device", "parameter"}
+            and all(isinstance(parameter[key], str) and parameter[key] for key in parameter)):
+        return
+    check.bad(where, "must be \"volume\", \"panning\", {\"send\": return name} or {\"device\": name, \"parameter\": name}")
+
+
+def _check_lane(check, lane, where, tempo, not_regular):
+    if not check.keys(lane, where, ("track", "parameter", "points"), ("track", "parameter", "points")):
+        return
+    if "track" in lane and check.text(lane["track"], where + ".track") and lane["track"] in not_regular:
+        check.bad(where + ".track", "is a return track; Live can only automate regular tracks through this route")
+    if "parameter" in lane:
+        _check_parameter(check, lane["parameter"], where + ".parameter")
+    times = []
+    for index, point in check.items(lane.get("points", []), where + ".points"):
+        place = "%s.points[%d]" % (where, index)
+        if not check.keys(point, place, ("time", "value", "curve"), ("time", "value")):
+            continue
+        if "time" in point:
+            times.append(check.time(point["time"], place + ".time", tempo))
+        if "value" in point:
+            check.level(point["value"], place + ".value")
+        if point.get("curve", "linear") not in CURVES:
+            check.bad(place + ".curve", "must be one of " + ", ".join(CURVES))
+    if isinstance(lane.get("points"), list):
+        known = [time for time in times if time is not None]
+        if len(set(known)) < 2:
+            check.bad(where + ".points", "needs points at two different times or more")
+        elif any(a > b for a, b in zip(known, known[1:])):
+            check.bad(where + ".points", "must be in time order")
+
+
+def _check_state_table(check, table, tempo, not_regular):
+    where = "state_table"
+    if not check.keys(table, where, ("states", "rows", "end", "locators"), ("states", "rows", "end")):
+        return
+    end = check.time(table["end"], where + ".end", tempo) if "end" in table else None
+    if not isinstance(table.get("locators", False), bool):
+        check.bad(where + ".locators", "must be true or false")
+    starts, fades = [], []
+    states = check.items(table.get("states", []), where + ".states")
+    if isinstance(table.get("states"), list) and len(states) < 2:
+        check.bad(where + ".states", "needs two states or more")
+    for index, state in states:
+        place = "%s.states[%d]" % (where, index)
+        if not check.keys(state, place, ("name", "time", "fade"), ("name", "time")):
+            starts.append(None), fades.append(0.0)
+            continue
+        if "name" in state:
+            check.text(state["name"], place + ".name")
+        start = check.time(state["time"], place + ".time", tempo) if "time" in state else None
+        fade = check.time(state["fade"], place + ".fade", tempo) if "fade" in state else 0.0
+        if start is not None and starts and starts[-1] is not None and start <= starts[-1]:
+            check.bad(place + ".time", "must be later than the state before it")
+        starts.append(start), fades.append(fade or 0.0)
+    for index in range(len(starts) - 1):
+        if None not in (starts[index], starts[index + 1]) and fades[index] and starts[index] + fades[index] > starts[index + 1]:
+            check.bad("%s.states[%d].fade" % (where, index), "runs past the start of the next state")
+    if end is not None and starts and starts[-1] is not None and end <= starts[-1] + fades[-1]:
+        check.bad(where + ".end", "must be later than the last state and its fade")
+    for index, row in check.items(table.get("rows", []), where + ".rows"):
+        place = "%s.rows[%d]" % (where, index)
+        if not check.keys(row, place, ("track", "parameter", "values", "curve"), ("track", "parameter", "values")):
+            continue
+        if "track" in row and check.text(row["track"], place + ".track") and row["track"] in not_regular:
+            check.bad(place + ".track", "is a return track; Live can only automate regular tracks through this route")
+        if "parameter" in row:
+            _check_parameter(check, row["parameter"], place + ".parameter")
+        if row.get("curve", "linear") not in CURVES:
+            check.bad(place + ".curve", "must be one of " + ", ".join(CURVES))
+        values = row.get("values")
+        if not isinstance(values, list) or len(values) != len(states):
+            check.bad(place + ".values", "needs one value per state (%d)" % len(states))
+        elif values[0] is None:
+            check.bad(place + ".values", "needs a value for the first state; null means 'as in the state before'")
+        else:
+            for position, value in enumerate(values):
+                if value is not None:
+                    check.level(value, "%s.values[%d]" % (place, position))
+
+
+def parse_spec(data):
+    """Check a spec and return it with every optional part filled in. Raises SpecError."""
+    check = _Check()
+    if not check.keys(data, "", ("name", "tempo", "tracks", "returns", "master", "locators", "automation", "state_table", "manual")):
+        raise SpecError(check.problems)
+    tempo = data.get("tempo")
+    if tempo is not None and not check.number(tempo, "tempo", 20, 999):
+        tempo = None
+    nominal = float(tempo or 120.0)
+    if "name" in data:
+        check.text(data["name"], "name")
+    names = {}
+    for section in ("returns", "tracks"):
+        seen = set()
+        for index, track in check.items(data.get(section, []), section):
+            where = "%s[%d]" % (section, index)
+            _check_track(check, track, where, section)
+            name = track.get("name") if isinstance(track, dict) else None
+            if isinstance(name, str):
+                if name in seen:
+                    check.bad(where + ".name", "'%s' is used twice; things are found by name, so names must differ" % name)
+                seen.add(name)
+        names[section] = seen
+    if "master" in data:
+        _check_track(check, data["master"], "master", "master")
+    not_regular = names["returns"] - names["tracks"]
+    for index, locator in check.items(data.get("locators", []), "locators"):
+        where = "locators[%d]" % index
+        if check.keys(locator, where, ("time", "name"), ("time", "name")):
+            if "time" in locator:
+                check.time(locator["time"], where + ".time", nominal)
+            if "name" in locator:
+                check.text(locator["name"], where + ".name")
+    for index, lane in check.items(data.get("automation", []), "automation"):
+        _check_lane(check, lane, "automation[%d]" % index, nominal, not_regular)
+    if data.get("state_table") is not None:
+        _check_state_table(check, data["state_table"], nominal, not_regular)
+    for index, step in check.items(data.get("manual", []), "manual"):
+        check.text(step, "manual[%d]" % index)
+    if check.problems:
+        raise SpecError(check.problems)
+    return {"name": data.get("name"), "tempo": None if tempo is None else float(tempo),
+            "tracks": list(data.get("tracks", [])), "returns": list(data.get("returns", [])), "master": data.get("master"),
+            "locators": list(data.get("locators", [])), "automation": list(data.get("automation", [])),
+            "state_table": data.get("state_table"), "manual": list(data.get("manual", []))}
+
+
+def load_spec(path):
+    """Read and check a spec file. Raises SpecError for a missing file or bad JSON too."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except OSError as error:
+        raise SpecError(["cannot read %s: %s" % (path, error.strerror or error)])
+    except ValueError as error:
+        raise SpecError(["%s is not valid JSON: %s" % (path, error)])
+    return parse_spec(data)
+
+
+def lanes_from_state_table(table, tempo):
+    """One automation lane per row. A state starts at its time; the move into it
+    takes its fade (none: a step). null keeps the value of the state before.
+    The last state is held to the table's end: Live drops a parameter back to
+    its earlier value where the written automation stops."""
+    starts = [beats(state["time"], tempo) for state in table["states"]]
+    fades = [beats(state["fade"], tempo) if "fade" in state else 0.0 for state in table["states"]]
+    lanes = []
+    for row in table["rows"]:
+        curve, current = row.get("curve", "linear"), row["values"][0]
+        points = [{"time": starts[0], "value": current, "curve": "hold"}]
+        for start, fade, value in list(zip(starts, fades, row["values"]))[1:]:
+            if value is None or value == current:
+                continue
+            if fade:
+                points.append({"time": start, "value": current, "curve": curve})
+                points.append({"time": start + fade, "value": value, "curve": "hold"})
+            else:
+                points.append({"time": start, "value": value, "curve": "hold"})
+            current = value
+        points.append({"time": beats(table["end"], tempo), "value": current, "curve": "hold"})
+        lanes.append({"track": row["track"], "parameter": row["parameter"], "points": points})
+    return lanes
+
+
+def _all_lanes(spec, tempo):
+    lanes = [{"track": lane["track"], "parameter": lane["parameter"],
+              "points": [{"time": beats(point["time"], tempo), "value": point["value"], "curve": point.get("curve", "linear")}
+                         for point in lane["points"]]} for lane in spec["automation"]]
+    if spec["state_table"]:
+        lanes += lanes_from_state_table(spec["state_table"], tempo)
+    return lanes
+
+
+def _all_locators(spec, tempo):
+    found = [(beats(locator["time"], tempo), locator["name"]) for locator in spec["locators"]]
+    table = spec["state_table"]
+    if table and table.get("locators"):
+        found += [(beats(state["time"], tempo), state["name"]) for state in table["states"]]
+    return found
+
+
+# ── talking to Live ──────────────────────────────────────────────────────────
+
+class _Live:
+    def __init__(self, send):
+        self.send = send
+
+    def batch(self, operations, size=BATCH):
+        """Run commands in batches. Yields (index, result, error) in order; a
+        command after a failed one is sent again in the next batch."""
+        position = 0
+        while position < len(operations):
+            chunk = operations[position:position + size]
+            answer = self.send("batch", {"operations": [{"command": command, "params": params} for command, params in chunk]})
+            moved = 0
+            for item in answer["results"]:
+                if item["status"] == "skipped":
+                    break
+                moved += 1
+                if item["status"] == "ok":
+                    yield position + item["index"], item["result"], None
+                else:
+                    yield position + item["index"], None, str(item["error"]["message"])
+            if not moved:
+                raise RuntimeError("Live answered a batch without running it")
+            position += moved
+
+    def read(self, operations, size=BATCH):
+        """Results in order; a read that failed gives its error as a string under 'error'."""
+        results = [None] * len(operations)
+        for index, result, error in self.batch(operations, size):
+            results[index] = {"error": error} if error is not None else result
+        return results
+
+
+def _answers_to(section, name):
+    """The names a track is found by. Live shows a return as 'A-Hall' when it
+    was named 'Hall', so a return answers to both."""
+    match = re.fullmatch(r"[A-L]-(.+)", name) if section == "return" else None
+    return [name, match.group(1)] if match else [name]
+
+
+def _return_index(state, name):
+    return next((index for index, row in enumerate(state["returns"]) if name in _answers_to("return", row["name"])), None)
+
+
+def _address(row):
+    return {"track_index": row["track_index"], "track_type": row["track_type"]}
+
+
+def _wanted_tracks(spec):
+    """(section, spec track, label) for every track the spec describes."""
+    found = [("return", track, "return '%s'" % track["name"]) for track in spec["returns"]]
+    found += [("track", track, "track '%s'" % track["name"]) for track in spec["tracks"]]
+    if spec["master"] is not None:
+        found.append(("master", dict(spec["master"], name=None), "master"))
+    return found
+
+
+def _device_names(device):
+    kind = device.get("device", device.get("plugin"))
+    return device.get("name", kind), kind
+
+
+def _match_devices(wanted, chain):
+    """Which chain position holds each wanted device (None: not there). By its
+    name first, then by the name a freshly inserted one has."""
+    taken, matches = set(), [None] * len(wanted)
+    for use_default in (False, True):
+        for index, device in enumerate(wanted):
+            if matches[index] is not None:
+                continue
+            name = _device_names(device)[1 if use_default else 0]
+            for position, found in enumerate(chain):
+                if position not in taken and found.get("name") == name:
+                    matches[index] = position
+                    taken.add(position)
+                    break
+    return matches
+
+
+def read_state(spec, live):
+    """Everything in the open set that the spec talks about."""
+    transport, structure, locators = live.read([("get_transport", {}), ("get_structure", {"limit": 128}), ("get_locators", {})])
+    for answer in (transport, structure, locators):
+        if "error" in answer:
+            raise RuntimeError(answer["error"])
+    if "returns" not in structure:
+        raise Refused(["the Remote Script in Live is older than this server; install the current one and restart Live"])
+    state = {"tempo": float(transport["tempo"]), "playing": bool(transport["is_playing"]),
+             "tracks": structure["tracks"], "returns": structure["returns"], "truncated": bool(structure.get("truncated")),
+             "locators": [(float(cue["time"]), cue.get("name", "")) for cue in locators.get("locators", [])], "detail": {}}
+    rows = {"track": {}, "return": {}}
+    for section, listed in (("track", structure["tracks"]), ("return", structure["returns"])):
+        for row in listed:
+            for name in _answers_to(section, row["name"]):
+                rows[section].setdefault(name, []).append(row)
+    state["rows"] = rows
+    wanted = [("return", track["name"]) for track in spec["returns"]] + [("track", track["name"]) for track in spec["tracks"]]
+    wanted += [("track", lane["track"]) for lane in spec["automation"]]
+    wanted += [("track", row["track"]) for row in (spec["state_table"] or {}).get("rows", [])]
+    present = []
+    for key in dict.fromkeys(wanted):
+        if len(rows[key[0]].get(key[1], [])) == 1:
+            present.append((key, rows[key[0]][key[1]][0]))
+    if spec["master"] is not None:
+        present.append((("master", None), {"track_index": 0, "track_type": "master", "name": None}))
+    reads = []
+    for key, row in present:
+        reads += [("get_mixer_state", _address(row)), ("get_device_chain", _address(row))]
+        if key[0] == "track":
+            reads.append(("get_track_routing", _address(row)))
+    answers = iter(live.read(reads))
+    for key, row in present:
+        detail = {"row": row, "mixer": next(answers), "chain": next(answers), "routing": next(answers) if key[0] == "track" else None}
+        if key[0] == "master" and "target_id" in detail["mixer"]:
+            row["target_id"] = detail["mixer"]["target_id"]
+        state["detail"][key] = detail
+    extra = []
+    for section, track, _ in _wanted_tracks(spec):
+        detail = state["detail"].get((section, track["name"]))
+        if detail is None or "error" in detail["chain"]:
+            continue
+        chain = detail["chain"].get("devices", [])
+        detail["matches"] = _match_devices(track.get("devices", []), chain)
+        detail["properties"], detail["sidechain"] = {}, {}
+        for index, device in enumerate(track.get("devices", [])):
+            position = detail["matches"][index]
+            if position is None:
+                continue
+            where = dict(_address(detail["row"]), device_path=chain[position]["device_path"])
+            if device.get("properties"):
+                extra.append((detail["properties"], index, ("get_device_properties", where)))
+            if device.get("sidechain"):
+                extra.append((detail["sidechain"], index, ("get_device_routing", where)))
+    for (holder, index, _), answer in zip(extra, live.read([read for _, _, read in extra])):
+        holder[index] = answer
+    return state
+
+
+def _problems(spec, state):
+    """Reasons this spec cannot be applied to this set, found without writing."""
+    problems = []
+    if state["truncated"]:
+        problems.append("the set has more than 128 tracks or returns, which is more than can be checked")
+    rows = state["rows"]
+    used = [("track", track["name"]) for track in spec["tracks"]] + [("return", track["name"]) for track in spec["returns"]]
+    for track in spec["tracks"]:
+        used += [("track", device["sidechain"]["from"]) for device in track.get("devices", []) if device.get("sidechain")]
+        if "output" in track:
+            used.append(("track", track["output"]))
+    for section, name in dict.fromkeys(used):
+        if len(rows[section].get(name, [])) > 1:
+            problems.append("Live has %d %ss named '%s'; rename them so the name means one thing"
+                            % (len(rows[section][name]), section, name))
+    returns = set(rows["return"]) | set(track["name"] for track in spec["returns"])
+    tracks = set(rows["track"]) | set(track["name"] for track in spec["tracks"])
+    for track in spec["tracks"]:
+        for name in track.get("sends", {}):
+            if name not in returns:
+                problems.append("track '%s' sends to '%s', but there is no return of that name in the spec or in Live"
+                                % (track["name"], name))
+    lanes = list(spec["automation"]) + list((spec["state_table"] or {}).get("rows", []))
+    for lane in lanes:
+        if lane["track"] not in tracks:
+            problems.append("automation names track '%s', which is not in the spec or in Live" % lane["track"])
+        elif len(rows["track"].get(lane["track"], [])) > 1:
+            problems.append("Live has %d tracks named '%s'; automation cannot tell them apart"
+                            % (len(rows["track"][lane["track"]]), lane["track"]))
+        parameter = lane["parameter"]
+        if isinstance(parameter, dict) and "send" in parameter and parameter["send"] not in returns:
+            problems.append("automation names a send to '%s', but there is no return of that name" % parameter["send"])
+    return list(dict.fromkeys(problems))
+
+
+# ── differences ──────────────────────────────────────────────────────────────
+
+class _Diff:
+    def __init__(self, phase, where, field, wanted, found, fix=None, what=None, reason=None):
+        self.phase, self.where, self.field, self.wanted, self.found = phase, where, field, wanted, found
+        self.fix, self.reason = fix, reason
+        self.what = what or "%s set to %s" % (field, wanted)
+
+    def public(self):
+        out = {"where": self.where, "field": self.field, "wanted": self.wanted, "found": self.found, "fixable": self.fix is not None}
+        if self.reason:
+            out["reason"] = self.reason
+        return out
+
+
+def _automated_by_spec(spec, state):
+    """The parameters the spec automates, as (track, ...) keys."""
+    keys = set()
+    for lane in list(spec["automation"]) + list((spec["state_table"] or {}).get("rows", [])):
+        parameter = lane["parameter"]
+        if isinstance(parameter, str):
+            keys.add((lane["track"], parameter))
+        elif "send" in parameter:
+            keys.add((lane["track"], "send", _return_index(state, parameter["send"])))
+        else:
+            keys.add((lane["track"], "device", parameter["device"], parameter["parameter"]))
+    return keys
+
+
+def _unless_automated(diff, record, in_spec):
+    """A fixed value written to an automated parameter switches its automation
+    off. So where Live has automation, the fixed value is left alone: silently
+    when the spec automates it too (the lane is checked instead), and as a
+    difference that cannot be fixed from here when the spec does not."""
+    if not (record or {}).get("automation"):
+        return [diff]
+    if in_spec:
+        return []
+    diff.fix, diff.reason = None, "the parameter is automated in Live, and a fixed value would switch that automation off"
+    return [diff]
+
+
+def _db_text(record):
+    if record.get("display"):
+        return record["display"]
+    return "-inf dB" if record.get("silence") else "%g dB" % round(record.get("db") or 0.0, 1)
+
+
+def _track_settings(section, track, where, detail, state, automated):
+    row, mixer, routing = detail["row"], detail["mixer"], detail["routing"] or {}
+    target = dict(_address(row), target_id=row.get("target_id"))
+    if "error" in mixer:
+        yield _Diff("settings", where, "mixer", "readable", None, reason=mixer["error"])
+        mixer = {}
+    def write(command, **fields):
+        return (command, dict(target, **fields))
+    if "color_index" in track and row.get("color_index") != track["color_index"]:
+        yield _Diff("settings", where, "color_index", track["color_index"], row.get("color_index"),
+                    write("set_track_color", color_index=track["color_index"]))
+    if "volume_db" in track and mixer:
+        wanted, volume = track["volume_db"], mixer["volume"]
+        same = volume.get("silence") if wanted == "-inf" else (not volume.get("silence") and volume.get("db") is not None
+                                                             and abs(volume["db"] - wanted) <= 0.1)
+        if not same:
+            diff = _Diff("settings", where, "volume", "-inf dB" if wanted == "-inf" else "%g dB" % wanted, _db_text(volume),
+                         write("set_track_mixer", volume_db=wanted))
+            for kept in _unless_automated(diff, volume, (track["name"], "volume") in automated):
+                yield kept
+    if "panning" in track and mixer and not _close(track["panning"], mixer["panning"].get("value")):
+        diff = _Diff("settings", where, "panning", track["panning"], mixer["panning"].get("value"),
+                     write("set_track_mixer", panning=track["panning"]))
+        for kept in _unless_automated(diff, mixer["panning"], (track["name"], "panning") in automated):
+            yield kept
+    if "mute" in track and mixer and mixer.get("mute") is not None and bool(mixer["mute"]) != track["mute"]:
+        yield _Diff("settings", where, "mute", track["mute"], bool(mixer["mute"]), write("set_track_mixer", mute=track["mute"]))
+    for name, wanted in track.get("sends", {}).items():
+        field = "send to '%s'" % name
+        position = _return_index(state, name)
+        sends = mixer.get("sends", [])
+        if position is None or position >= len(sends):
+            if mixer:
+                yield _Diff("settings", where, field, wanted, None, reason="there is no return of that name yet")
+            continue
+        send = sends[position]
+        if isinstance(wanted, str):
+            level = _display_number(wanted)[0]
+            same = send.get("silence") if math.isinf(level) else (send.get("db") is not None and abs(send["db"] - level) <= 0.1)
+            found = _db_text(send)
+        else:
+            same, found = _close(wanted, send.get("value")), send.get("value")
+        if not same:
+            diff = _Diff("settings", where, field, wanted, found, write("set_track_mixer", sends={str(position): wanted}))
+            for kept in _unless_automated(diff, send, (track["name"], "send", position) in automated):
+                yield kept
+    for key, field in (("output", "output_type"), ("input", "input_type"), ("monitoring", "monitoring")):
+        if key in track and routing.get(field) != track[key]:
+            if "error" in routing:
+                yield _Diff("settings", where, key, track[key], None, reason=routing["error"])
+            else:
+                yield _Diff("settings", where, key, track[key], routing.get(field), write("set_track_routing", **{field: track[key]}))
+
+
+def _device_settings(device, label, found, properties, sidechain, target, automated):
+    name = _device_names(device)[0]
+    target = dict(target, device_path=found["device_path"], device_id=found["target_id"])
+    if found.get("name") != name:
+        yield _Diff("settings", label, "name", name, found.get("name"), ("edit_device", dict(target, action="rename", name=name)),
+                    "renamed to '%s'" % name)
+    parameters = found.get("parameters", [])
+    for key, wanted in device.get("parameters", {}).items():
+        named = [p for p in parameters if p["name"] == key] or [p for p in parameters if p["name"].lower() == key.lower()]
+        if len(named) != 1:
+            reason = ("the device has more than one parameter of that name" if named else
+                      "the device has no parameter of that name; it has: %s" % ", ".join(p["name"] for p in parameters[:48]))
+            yield _Diff("settings", label, key, wanted, None, reason=reason)
+            continue
+        parameter = named[0]
+        if isinstance(wanted, str):
+            same, current, value = same_display(wanted, parameter.get("display")), parameter.get("display"), {"display_value": wanted}
+        else:
+            same = _close(wanted, parameter.get("value"), parameter.get("max", 1.0) - parameter.get("min", 0.0))
+            current, value = parameter.get("value"), {"value": wanted}
+        if not same:
+            diff = _Diff("settings", label, key, wanted, current, ("set_device_parameter_value", dict(
+                target, parameter_index=parameter["parameter_index"], parameter_id=parameter.get("parameter_id"), **value)))
+            for kept in _unless_automated(diff, parameter, (name, parameter["name"]) in automated):
+                yield kept
+    if device.get("properties"):
+        listed = {item["name"]: item for item in (properties or {}).get("properties", [])}
+        for key, wanted in device["properties"].items():
+            item = listed.get(key)
+            if item is None:
+                yield _Diff("settings", label, key, wanted, None, reason=(properties or {}).get("error") or (
+                    "the device has no setting of that name; it has: %s" % ", ".join(sorted(listed)[:48])))
+            elif isinstance(wanted, str) and "options" in item:
+                if item.get("option") != wanted:
+                    yield _Diff("settings", label, key, wanted, item.get("option"),
+                                ("set_device_property", dict(target, property=key, option=wanted)))
+            elif item.get("value") != wanted or isinstance(item.get("value"), bool) != isinstance(wanted, bool):
+                yield _Diff("settings", label, key, wanted, item.get("value"),
+                            ("set_device_property", dict(target, property=key, value=wanted)))
+    if device.get("sidechain"):
+        side, current = device["sidechain"], sidechain or {}
+        if "error" in current or not current:
+            yield _Diff("settings", label, "sidechain source", side["from"], None,
+                        reason=current.get("error") or "the device has no sidechain input")
+            return
+        if current.get("input_type") != side["from"]:
+            fields = {"input_type": side["from"]}
+            if "channel" in side:
+                fields["input_channel"] = side["channel"]
+            yield _Diff("settings", label, "sidechain source", side["from"], current.get("input_type"),
+                        ("set_device_routing", dict(target, **fields)))
+        elif "channel" in side and current.get("input_channel") != side["channel"]:
+            yield _Diff("settings", label, "sidechain channel", side["channel"], current.get("input_channel"),
+                        ("set_device_routing", dict(target, input_channel=side["channel"])))
+        if current.get("sidechain_on") is not None and bool(current["sidechain_on"]) != side.get("on", True):
+            yield _Diff("settings", label, "sidechain on", side.get("on", True), bool(current["sidechain_on"]),
+                        ("set_device_routing", dict(target, sidechain_on=side.get("on", True))))
+
+
+def differences(spec, state):
+    """Every way the set differs from the spec, automation aside, each with the
+    command that would fix it where there is one."""
+    tempo, automated = spec["tempo"] or state["tempo"], _automated_by_spec(spec, state)
+    if spec["tempo"] is not None and abs(state["tempo"] - spec["tempo"]) > 1e-3:
+        yield _Diff("song", "song", "tempo", spec["tempo"], state["tempo"], ("set_song_settings", {"tempo": spec["tempo"]}))
+    for section, track, where in _wanted_tracks(spec):
+        detail = state["detail"].get((section, track["name"]))
+        if detail is None:
+            kind = "return" if section == "return" else track["kind"]
+            yield _Diff("structure", where, "exists", True, False,
+                        ("edit_structure", {"action": "create_track", "kind": kind, "name": track["name"]}), "created")
+            continue
+        row = detail["row"]
+        if section == "track" and row.get("kind") not in (None, track["kind"]):
+            yield _Diff("structure", where, "kind", track["kind"], row.get("kind"),
+                        reason="Live cannot change a track's kind; rename the existing track and build again")
+        mine = automated if section == "track" else ()
+        for diff in _track_settings(section, track, where, detail, state, mine):
+            yield diff
+        if "error" in detail["chain"]:
+            if track.get("devices"):
+                yield _Diff("devices", where, "devices", "readable", None, reason=detail["chain"]["error"])
+            continue
+        chain, target = detail["chain"].get("devices", []), dict(_address(row), target_id=row.get("target_id"))
+        placed = []
+        for index, device in enumerate(track.get("devices", [])):
+            name, kind = _device_names(device)
+            label, position = "%s / device '%s'" % (where, name), detail["matches"][index]
+            if position is None:
+                if "plugin" in device:
+                    yield _Diff("devices", label, "exists", True, False, ("load_plugin", dict(target, plugin=kind, name=name)), "loaded")
+                else:
+                    # Named at once: a default preset of the user's can give a
+                    # new device a name it would not be found by next time.
+                    yield _Diff("devices", label, "exists", True, False, [
+                        ("edit_device", dict(target, action="insert", device_name=kind)),
+                        ("edit_device", dict(target, action="rename", name=name, device_path=_From(1, "device_path"),
+                                             device_id=_From(1, "target_id")))], "inserted")
+                continue
+            placed.append(position)
+            on_device = set(key[2:] for key in mine if len(key) == 4 and key[:2] == (track["name"], "device"))
+            for diff in _device_settings(device, label, chain[position], detail["properties"].get(index),
+                                         detail["sidechain"].get(index), target, on_device):
+                yield diff
+        if placed != sorted(placed):
+            yield _Diff("devices", where, "device order", [_device_names(d)[0] for d in track.get("devices", [])],
+                        [found.get("name") for found in chain], reason="the devices are there but in another order; move them by hand")
+    for time, name in _all_locators(spec, tempo):
+        near = [other for when, other in state["locators"] if abs(when - time) < 0.01]
+        where = "locator '%s'" % name
+        if not near:
+            yield _Diff("locators", where, "exists", True, False, ("create_locator", {"name": name, "time": time}),
+                        "created at beat %g" % time)
+        elif name not in near:
+            yield _Diff("locators", where, "name", name, near[0], ("create_locator", {"name": name, "time": time}), "renamed")
+
+
+def _lane_label(lane):
+    parameter = lane["parameter"]
+    if isinstance(parameter, str):
+        text = parameter
+    elif "send" in parameter:
+        text = "send to '%s'" % parameter["send"]
+    else:
+        text = "device '%s' %s" % (parameter["device"], parameter["parameter"])
+    return "automation of track '%s' %s" % (lane["track"], text)
+
+
+def _lane_samples(points):
+    """(time, value) pairs where the written automation has one certain value.
+    Never at the last point: Live's automation stops just short of it, and the
+    parameter reads there as it did before anything was written."""
+    samples, last = [], len(points) - 1
+    for index, point in enumerate(points[:-1]):
+        before = points[index - 1] if index else None
+        jump = before is not None and (before["time"] == point["time"]
+                                       or (before["curve"] == "hold" and before["value"] != point["value"]))
+        if not jump and points[index + 1]["time"] != point["time"]:
+            samples.append((point["time"], point["value"]))
+        if point["curve"] == "hold" and points[index + 1]["time"] - point["time"] > 0.5:
+            samples.append(((point["time"] + points[index + 1]["time"]) / 2.0, point["value"]))
+    if len(samples) > AUTOMATION_SAMPLES:
+        step = (len(samples) - 1) / float(AUTOMATION_SAMPLES - 1)
+        samples = [samples[int(round(i * step))] for i in range(AUTOMATION_SAMPLES)]
+    return samples
+
+
+def automation_differences(spec, state, live):
+    """Lanes whose automation in Live does not read as the spec says. Reading
+    moves the playhead (Live puts it back), so this needs playback stopped."""
+    tempo = spec["tempo"] or state["tempo"]
+    jobs, out = [], []
+    for lane in _all_lanes(spec, tempo):
+        label, detail = _lane_label(lane), state["detail"].get(("track", lane["track"]))
+        if detail is None:
+            continue                                   # the missing track is already reported
+        row, parameter = detail["row"], lane["parameter"]
+        target, span = dict(_address(row)), 1.0
+        if isinstance(parameter, str):
+            target["mixer_parameter"] = parameter
+        elif "send" in parameter:
+            position = _return_index(state, parameter["send"])
+            if position is None:
+                out.append(_Diff("automation", label, "values", "written", None, reason="there is no return of that name yet"))
+                continue
+            target.update(mixer_parameter="send", send_index=position)
+        else:
+            chain = [] if "error" in detail["chain"] else detail["chain"].get("devices", [])
+            device = next((found for found in chain if found.get("name") == parameter["device"]), None)
+            named = [p for p in (device or {}).get("parameters", []) if p["name"] == parameter["parameter"]]
+            if len(named) != 1:
+                out.append(_Diff("automation", label, "values", "written", None,
+                                 reason="the track has no device of that name" if device is None
+                                 else "the device has no single parameter of that name"))
+                continue
+            target.update(device_path=device["device_path"], device_id=device["target_id"], parameter_index=named[0]["parameter_index"])
+            span = named[0].get("max", 1.0) - named[0].get("min", 0.0)
+        points = [dict({"time": point["time"], "curve": point["curve"]},
+                       **({"display_value": point["value"]} if isinstance(point["value"], str) else {"value": point["value"]}))
+                  for point in lane["points"]]
+        jobs.append((label, lane, target, span, points, _lane_samples(lane["points"]), row))
+    reads = [("get_automation", dict(target, location="arrangement", times=[time for time, _ in samples]))
+             for _, _, target, _, _, samples, _ in jobs]
+    for (label, lane, target, span, points, samples, row), answer in zip(jobs, live.read(reads, AUTOMATION_BATCH)):
+        wrong = answer.get("error")
+        if wrong is None:
+            for (time, wanted), found in zip(samples, answer.get("points", [])):
+                same = same_display(wanted, found.get("display")) if isinstance(wanted, str) else _close(wanted, found.get("value"), span)
+                if not same:
+                    wrong = "at beat %g it reads %s, not %s" % (time, found.get("display") or found.get("value"), wanted)
+                    break
+        if wrong is not None:
+            wanted = "%d points from beat %g to %g" % (len(points), points[0]["time"], points[-1]["time"])
+            write = ("write_automation", dict(target, target_id=row.get("target_id"), action="write", location="arrangement", points=points))
+            out.append(_Diff("automation", label, "values", wanted, wrong, write, "written (%d points)" % len(points)))
+    return out
+
+
+# ── audit and build ──────────────────────────────────────────────────────────
+
+def _report(spec, state, found, applied=(), failed=None, skipped=()):
+    named = set(track["name"] for track in spec["tracks"])
+    return {"spec": spec["name"], "complete": failed is None and not found,
+            "differences": [diff.public() for diff in found], "applied": list(applied), "failed": failed,
+            "skipped": list(skipped), "manual": list(spec["manual"]),
+            "not_in_spec": [row["name"] for row in state["tracks"] if row["name"] not in named]}
+
+
+def audit(spec, send):
+    """Compare the open set with the spec. Reads only."""
+    live = _Live(send)
+    state = read_state(spec, live)
+    problems = _problems(spec, state)
+    if problems:
+        raise Refused(problems)
+    found, skipped = list(differences(spec, state)), []
+    if _all_lanes(spec, spec["tempo"] or state["tempo"]):
+        if state["playing"]:
+            skipped.append("automation (Live is playing; it can only be read while stopped)")
+        else:
+            found += automation_differences(spec, state, live)
+    return _report(spec, state, found, skipped=skipped)
+
+
+def _find_plugins(spec, state, live):
+    """uri for each plugin that still has to be loaded; problems for those not installed."""
+    needed = [diff.fix[1]["plugin"] for diff in differences(spec, state)
+              if isinstance(diff.fix, tuple) and diff.fix[0] == "load_plugin"]
+    for section, track, _ in _wanted_tracks(spec):
+        if state["detail"].get((section, track["name"])) is None:
+            needed += [device["plugin"] for device in track.get("devices", []) if "plugin" in device]
+    needed, uris, problems = list(dict.fromkeys(needed)), {}, []
+    for start in range(0, len(needed), 64):
+        answer = live.send("find_plugins", {"names": needed[start:start + 64]})
+        for plugin in answer["plugins"]:
+            if plugin["found"]:
+                uris[plugin["name"]] = plugin["matches"][0]["uri"]
+            elif not answer.get("complete", True):
+                problems.append("Live's plugin list could not be read to the end, and plugin '%s' was not in the part that was"
+                                % plugin["name"])
+            else:
+                similar = plugin.get("similar") or []
+                problems.append("plugin '%s' is not installed%s" % (
+                    plugin["name"], " (installed with a similar name: %s)" % ", ".join(similar) if similar else ""))
+    return uris, problems
+
+
+def _load_plugin(live, fix, uris):
+    """Load a plugin at the end of a track's chain and give it the wanted name."""
+    address = {"track_index": fix["track_index"], "track_type": fix["track_type"]}
+    before = live.send("get_device_chain", dict(address))
+    live.send("load_browser_item", dict(address, item_uri=uris[fix["plugin"]]))
+    after = live.send("get_device_chain", dict(address))
+    known = set(device["target_id"] for device in before.get("devices", []))
+    fresh = [device for device in after.get("devices", []) if device["target_id"] not in known]
+    if len(fresh) != 1:
+        raise RuntimeError("the plugin was sent to Live but %d new devices appeared on the track" % len(fresh))
+    if fresh[0].get("name") != fix["name"]:
+        live.send("edit_device", dict(address, target_id=fix["target_id"], action="rename", name=fix["name"],
+                                      device_path=fresh[0]["device_path"], device_id=fresh[0]["target_id"]))
+
+
+def _apply(live, diffs, applied, uris, size):
+    """Run the fixes in order. Raises _StepFailed at the first one Live refuses."""
+    waiting = []
+    def send(group):
+        """One batch. The commands of one fix stay together, and a _From
+        becomes a reference to an earlier command of that batch."""
+        commands, owners = [], []
+        for diff in group:
+            for command, params in (diff.fix if isinstance(diff.fix, list) else [diff.fix]):
+                here = len(commands)
+                commands.append((command, dict((key, {"from": here - value.back, "field": value.field}
+                                                if isinstance(value, _From) else value) for key, value in params.items())))
+                owners.append(diff)
+        try:
+            for index, _, error in live.batch(commands, len(commands)):
+                if error is not None:
+                    raise _StepFailed(owners[index].where, error)
+                if index + 1 == len(owners) or owners[index + 1] is not owners[index]:
+                    applied.append({"where": owners[index].where, "what": owners[index].what})
+        except _StepFailed:
+            raise
+        except Exception as error:
+            raise _StepFailed("a batch of %d writes starting at %s" % (len(commands), group[0].where), str(error))
+
+    def flush():
+        group, count = [], 0
+        try:
+            for diff in waiting:
+                length = len(diff.fix) if isinstance(diff.fix, list) else 1
+                if group and count + length > size:
+                    send(group)
+                    group, count = [], 0
+                group.append(diff)
+                count += length
+            if group:
+                send(group)
+        finally:
+            del waiting[:]
+    for diff in diffs:
+        if isinstance(diff.fix, list) or diff.fix[0] != "load_plugin":
+            waiting.append(diff)
+            continue
+        flush()
+        try:
+            _load_plugin(live, diff.fix[1], uris)
+        except Exception as error:
+            raise _StepFailed(diff.where, str(error))
+        applied.append({"where": diff.where, "what": diff.what})
+    flush()
+
+
+def build(spec, send):
+    """Make the open set match the spec, then check it. Returns the report;
+    raises Refused (nothing written) when the spec cannot be applied here."""
+    live = _Live(send)
+    state = read_state(spec, live)
+    problems = _problems(spec, state)
+    if state["playing"]:
+        problems.append("Stop playback first: locators and automation cannot be written while Live plays")
+    uris = {}
+    if not problems:
+        uris, problems = _find_plugins(spec, state, live)
+    if problems:
+        raise Refused(problems)
+    applied, failed = [], None
+    for phase in PHASES:
+        if phase == "automation":
+            todo = [diff for diff in automation_differences(spec, state, live) if diff.fix]
+        else:
+            todo = [diff for diff in differences(spec, state) if diff.phase == phase and diff.fix]
+        if not todo:
+            continue
+        try:
+            _apply(live, todo, applied, uris, AUTOMATION_BATCH if phase == "automation" else BATCH)
+        except _StepFailed as error:
+            failed = {"where": error.where, "message": error.message, "phase": phase}
+        state = read_state(spec, live)
+        if failed:
+            break
+    found, skipped = list(differences(spec, state)), []
+    if _all_lanes(spec, spec["tempo"] or state["tempo"]):
+        if failed:
+            skipped.append("automation (the build stopped before it)")
+        else:
+            found += automation_differences(spec, state, live)
+    return _report(spec, state, found, applied, failed, skipped)
+
+
+# ── command line ─────────────────────────────────────────────────────────────
+
+def describe(report):
+    """A report as lines a person can read."""
+    lines = ["%s: %s" % (report["spec"] or "session", "matches the spec" if report["complete"] else "does NOT match the spec yet")]
+    lines += ["  did   %s: %s" % (item["where"], item["what"]) for item in report["applied"]]
+    if report["failed"]:
+        lines.append("  FAILED at %s: %s" % (report["failed"]["where"], report["failed"]["message"]))
+    for diff in report["differences"]:
+        lines.append("  %s %s: %s is %s, wanted %s%s" % ("diff " if diff["fixable"] else "STUCK", diff["where"], diff["field"],
+                                                       json.dumps(diff["found"]), json.dumps(diff["wanted"]),
+                                                       " (%s)" % diff["reason"] if diff.get("reason") else ""))
+    lines += ["  not checked: %s" % item for item in report["skipped"]]
+    lines += ["  by hand: %s" % item for item in report["manual"]]
+    if report["not_in_spec"]:
+        lines.append("  tracks in Live that the spec does not name (left alone): %s" % ", ".join(report["not_in_spec"]))
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Build the open Live set from a session spec, or audit it against one.")
+    parser.add_argument("action", choices=("audit", "build", "check"),
+                        help="audit: compare, change nothing. build: write what differs. check: only check the spec file.")
+    parser.add_argument("spec", help="path to the spec (JSON)")
+    parser.add_argument("--target", help="a named Live from targets.json (default: ABLETON_TARGET or this machine)")
+    parser.add_argument("--json", action="store_true", help="print the report as JSON")
+    options = parser.parse_args(argv)
+    try:
+        spec = load_spec(options.spec)
+        if options.action == "check":
+            print("The spec is well formed.")
+            return 0
+        import os
+        if options.target:
+            os.environ["ABLETON_TARGET"] = options.target
+        from . import server
+        connection = server.get_ableton_connection()
+        report = (build if options.action == "build" else audit)(spec, connection.send_command)
+    except SpecError as error:
+        print("\n".join(["The spec has problems:"] + ["  " + problem for problem in error.problems]), file=sys.stderr)
+        return 2
+    except Refused as error:
+        print("\n".join(["Nothing was written:"] + ["  " + problem for problem in error.problems]), file=sys.stderr)
+        return 2
+    print(json.dumps(report, indent=2) if options.json else describe(report))
+    return 0 if report["complete"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

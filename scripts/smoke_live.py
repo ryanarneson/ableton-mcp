@@ -102,6 +102,15 @@ class Smoke:
             self.cursor = result["cursor"]
             return f"cursor {self.cursor}"
 
+        def spec_audit():
+            # Read-only: an empty spec compared with the open set. Exercises
+            # the batched reads the session builder is made of.
+            from MCP_Server import session_builder
+            report = session_builder.audit(session_builder.parse_spec({"name": "smoke", "tracks": []}), self.send)
+            if not report["complete"]:
+                raise RuntimeError(f"an empty spec should match any set: {report['differences']}")
+            return f"{len(report['not_in_spec'])} tracks read for an audit"
+
         self.check("Remote Script version matches", script_version)
         self.check("session info", session)
         self.check("tracks overview", overview)
@@ -109,6 +118,7 @@ class Smoke:
         self.check("target identity", identity)
         self.check("batch of two reads", batch_of_reads)
         self.check("snapshot narrowed to one section", scoped_snapshot)
+        self.check("session spec audit", spec_audit)
         self.check("change feed cursor", change_cursor)
 
     # ── through the MCP tool layer ───────────────────────────────────────────
