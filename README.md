@@ -336,6 +336,9 @@ Once the config file has been set on Claude, and the remote script is running in
 - Load instruments and effects from Ableton's browser
 - Add notes to MIDI clips
 - Change tempo and other session parameters
+- Launch scenes, undo and redo, capture MIDI
+- Load effects on return tracks and the master, reorder and delete devices
+- Create return tracks and set track colours
 
 ### Example Commands
 

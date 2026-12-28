@@ -5,7 +5,7 @@
     uv run python scripts/smoke_live.py --write    # also create a scratch track
 
 --write appends one MIDI track named "MCP smoke test", writes three notes into
-it and reads them back. It then tries to delete the track; deletion is off by
+it, reads them back and sets the track's colour. It then tries to delete the track; deletion is off by
 default in the safety policy (docs/integration-safety.md), so the track is
 usually left behind for you to delete. Use an empty or throwaway set.
 
@@ -137,6 +137,15 @@ class Smoke:
                 raise RuntimeError(f"sent {sent}, Live kept {got}")
             return f"{len(kept)} notes read back"
 
+        def colour():
+            wanted = 13
+            record = self.send("set_track_color", {
+                "track_index": created["track_index"], "target_id": created["target_id"],
+                "color_index": wanted})
+            if record.get("color_index") != wanted:
+                raise RuntimeError(f"asked for palette colour {wanted}, Live kept {record.get('color_index')}")
+            return f"palette {wanted} = {record.get('color')}"
+
         def cleanup():
             try:
                 self.send("edit_structure", {
@@ -152,6 +161,7 @@ class Smoke:
         if self.check("create scratch MIDI track with a clip", create) is None:
             return
         self.check("write notes and read them back", notes_round_trip)
+        self.check("set the scratch track's colour", colour)
         self.check("clean up", cleanup)
 
 

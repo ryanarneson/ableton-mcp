@@ -40,7 +40,7 @@ EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.9.2"
+SCRIPT_VERSION = "1.9.3"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -125,7 +125,19 @@ INTEGRATION_COMMANDS = {
     "set_track_routing": ("_cmd_set_track_routing", True),
     "get_mixer_state": ("_cmd_get_mixer_state", False),
     "set_track_mixer": ("_cmd_set_track_mixer", True),
+
+    "fire_scene": ("_cmd_fire_scene", True),
+    "undo": ("_cmd_undo", True),
+    "redo": ("_cmd_redo", True),
+    "delete_device": ("_cmd_delete_device", True),
+    "move_device": ("_cmd_move_device", True),
+    "set_track_color": ("_cmd_set_track_color", True),
+    "capture_midi": ("_cmd_capture_midi", True),
 }
+TRACK_TYPES = ("track", "return", "master")
+DEVICE_SELECTOR_FIELDS = frozenset(("track_index", "track_type", "target_id", "expected_track_name",
+                                    "device_path", "device_index", "device_id", "expected_class"))
+CAPTURE_DESTINATIONS = {"auto": 0, "session": 1, "arrangement": 2}
 SCRIPT_CAPABILITIES += sorted(INTEGRATION_COMMANDS)
 
 # Queue bounds limit the work accepted and executed during one Live callback.
@@ -237,7 +249,7 @@ SAFETY_COMMANDS = {
     "playback": set(("start_playback", "stop_playback", "fire_clip", "stop_clip", "fire_scene", "stop_all_clips", "jump_to_cue")),
     "mixer": set(("set_track_mixer", "set_rack_chain")),
     "routing": set(("set_track_routing", "set_track_monitoring", "set_device_routing")),
-    "structure": set(("create_midi_track", "create_audio_track", "create_clip", "create_audio_clip", "duplicate_track", "create_return_track", "create_scene", "duplicate_scene", "move_device", "load_browser_item", "load_instrument_or_effect", "map_rack_magnitude", "duplicate_session_clip_to_arrangement", "insert_device", "insert_rack_chain", "copy_drum_pad")),
+    "structure": set(("create_midi_track", "create_audio_track", "create_clip", "create_audio_clip", "duplicate_track", "create_return_track", "create_scene", "duplicate_scene", "move_device", "load_browser_item", "load_instrument_or_effect", "map_rack_magnitude", "duplicate_session_clip_to_arrangement", "capture_midi", "insert_device", "insert_rack_chain", "copy_drum_pad")),
     "undo": set(("undo", "redo")),
 }
 
@@ -1016,11 +1028,11 @@ class AbletonMCP(ControlSurface):
             elif command_type == "load_instrument_or_effect":
                 track_index = params.get("track_index", 0)
                 uri = params.get("uri", "")
-                response["result"] = self._load_instrument_or_effect(track_index, uri)
+                response["result"] = self._load_instrument_or_effect(track_index, uri, params.get("track_type", "track"))
             elif command_type == "load_browser_item":
                 track_index = params.get("track_index", 0)
                 item_uri = params.get("item_uri", "")
-                response["result"] = self._load_browser_item(track_index, item_uri)
+                response["result"] = self._load_browser_item(track_index, item_uri, params.get("track_type", "track"))
             # ── Arrangement view commands ──────────────────────────────
             elif command_type == "switch_to_arrangement_view":
                 response["result"] = self._switch_to_arrangement_view()
@@ -1116,6 +1128,7 @@ class AbletonMCP(ControlSurface):
             "snapshot_schema": "ableton_mcp_snapshot_v2",
             "passive_listeners": True,
             "write_identity_check": True,
+            "load_track_types": list(TRACK_TYPES),
         }
     
     def _safe_song_property(self, attr, cast, default):
@@ -1672,6 +1685,143 @@ class AbletonMCP(ControlSurface):
         return self._transaction(changes, lambda: self._cmd_get_simpler(params))
 
 
+    def _cmd_fire_scene(self, params):
+        if set(params) - {"scene_index", "scene_id"}:
+            raise ValueError("Unknown fire_scene field")
+        scene, index = self._resolve_scene(params)
+        scene.fire()
+        # Launch is quantized, so this is a request and not proof of playback.
+        return self._target_record(scene, scene_index=index, fire_requested=True)
+
+    def _history_step(self, verb, params):
+        if params:
+            raise ValueError(verb + " takes no fields")
+        song = self._song
+        if not getattr(song, "can_" + verb):
+            raise ValueError("Nothing to " + verb)
+        getattr(song, verb)()
+        return DeferredOperation(lambda: {
+            verb + "_requested": True, "can_undo": bool(song.can_undo), "can_redo": bool(song.can_redo)})
+
+    def _cmd_undo(self, params):
+        return self._history_step("undo", params)
+
+    def _cmd_redo(self, params):
+        return self._history_step("redo", params)
+
+    def _device_holder(self, track, path):
+        """The track or rack chain that directly owns the device at path."""
+        holder = track
+        for offset in range(0, len(path) - 1, 2):
+            holder = holder.devices[path[offset]].chains[path[offset + 1]]
+        return holder
+
+    def _sibling_devices(self, holder, path):
+        return [self._target_record(d, device_path=path[:-1] + [i], class_name=str(d.class_name))
+                for i, d in enumerate(list(holder.devices)[:128])]
+
+    def _cmd_delete_device(self, params):
+        if set(params) - DEVICE_SELECTOR_FIELDS:
+            raise ValueError("Unknown device edit field")
+        track, device, path = self._resolve_device(params, True)
+        holder = self._device_holder(track, path)
+        holder.delete_device(path[-1])
+        def deleted():
+            if any(same_live_object(device, current) for current in holder.devices):
+                raise CommandFailure("delete_unverified", "Device deletion not observed; do not automatically retry")
+            return {"deleted": True, "devices": self._sibling_devices(holder, path)}
+        return DeferredOperation(deleted)
+
+    def _cmd_move_device(self, params):
+        if set(params) - DEVICE_SELECTOR_FIELDS - {"destination_index"}:
+            raise ValueError("Unknown device edit field")
+        track, device, path = self._resolve_device(params, True)
+        holder = self._device_holder(track, path)
+        wanted = strict_index(params.get("destination_index"), "destination_index", len(holder.devices))
+        current = path[-1]
+        if wanted != current:
+            # Live inserts before the given position, counted with the device
+            # still in its old place, so a move towards the end is one further.
+            self._song.move_device(device, holder, wanted if wanted < current else wanted + 1)
+        def report():
+            found = [i for i, d in enumerate(holder.devices) if same_live_object(d, device)]
+            if len(found) != 1:
+                raise CommandFailure("move_unverified", "Moved device not found in its chain; read the chain before retrying")
+            return self._target_record(
+                device, device_path=path[:-1] + [found[0]], requested_index=wanted,
+                moved_to_requested_index=found[0] == wanted, devices=self._sibling_devices(holder, path))
+        return DeferredOperation(report)
+
+    def _color_record(self, track, kind, index):
+        return self._target_record(track, track_type=kind, track_index=index,
+                                   color="#%06x" % int(track.color), color_index=int(track.color_index))
+
+    def _cmd_set_track_color(self, params):
+        if set(params) - {"track_index", "track_type", "target_id", "expected_track_name", "color", "color_index"}:
+            raise ValueError("Unknown colour field")
+        track, kind, index = self._resolve_track(params, True)
+        if ("color" in params) == ("color_index" in params):
+            raise ValueError("Give exactly one of color or color_index")
+        try:
+            self._color_record(track, kind, index)
+        except (AttributeError, RuntimeError, TypeError):
+            raise ValueError("This track has no colour on this host")
+        if "color_index" in params:
+            value = params["color_index"]
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 69:
+                raise ValueError("color_index must be an integer 0..69")
+            return self._transaction([(track, "color_index", value)], lambda: self._color_record(track, kind, index))
+        text = params["color"]
+        if not isinstance(text, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", text):
+            raise ValueError("color must be a '#RRGGBB' string")
+        requested = text.lower()
+        track.color = int(requested[1:], 16)
+        def report():
+            # Live keeps the nearest colour of its palette, not the RGB sent.
+            record = self._color_record(track, kind, index)
+            record.update(requested_color=requested, snapped_to_palette=record["color"] != requested)
+            return record
+        return DeferredOperation(report)
+
+    def _cmd_capture_midi(self, params):
+        if set(params) - {"destination"}:
+            raise ValueError("Unknown capture_midi field")
+        destination = params.get("destination", "auto")
+        if not isinstance(destination, str) or destination not in CAPTURE_DESTINATIONS:
+            raise ValueError("destination must be auto, session or arrangement")
+        song = self._song
+        if not getattr(song, "can_capture_midi", False):
+            raise ValueError("Nothing to capture: Live has no recently played MIDI from an armed or monitored track")
+        def arrangement_count(track):
+            try:
+                return len(track.arrangement_clips)
+            except (AttributeError, RuntimeError):
+                return 0
+        tracks = list(song.tracks)[:128]
+        before = [([slot.clip if slot.has_clip else None for slot in list(track.clip_slots)[:256]],
+                   arrangement_count(track)) for track in tracks]
+        song.capture_midi(CAPTURE_DESTINATIONS[destination])
+        def step():
+            session, arrangement = [], []
+            for track_index, (track, (clips, count)) in enumerate(zip(tracks, before)):
+                for clip_index, (slot, old) in enumerate(zip(track.clip_slots, clips)):
+                    if slot.has_clip and (old is None or not same_live_object(slot.clip, old)):
+                        session.append(self._target_record(slot.clip, track_index=track_index, clip_index=clip_index))
+                added = arrangement_count(track) - count
+                if added > 0:
+                    arrangement.append({"track_index": track_index, "count": added})
+            if not session and not arrangement:
+                return _WAIT_FOR_TICK
+            result = {"captured": True, "destination": destination,
+                      "new_session_clips": session, "new_arrangement_clips": arrangement}
+            try:
+                # Capturing into an empty set also sets the tempo.
+                result["tempo"] = finite_number(song.tempo, "tempo")
+            except (AttributeError, RuntimeError, ValueError):
+                result["tempo"] = None
+            return result
+        return DeferredOperation(step, max_ticks=20)
+
     def _cmd_get_structure(self, params):
         limit = strict_index(params.get("limit", 128), "limit")
         if not 1 <= limit <= 128:
@@ -1688,10 +1838,10 @@ class AbletonMCP(ControlSurface):
         self._check_identity(scene, params.get("scene_id"), True)
         return scene, index
 
-    def _owned_track_cleanup(self, track):
-        matches = [i for i, current in enumerate(self._song.tracks) if same_live_object(current, track)]
+    def _owned_track_cleanup(self, track, kind="track"):
+        matches = [i for i, current in enumerate(self._track_list(kind)) if same_live_object(current, track)]
         if len(matches) == 1:
-            self._song.delete_track(matches[0])
+            (self._song.delete_return_track if kind == "return" else self._song.delete_track)(matches[0])
         elif matches:
             raise CommandFailure("cleanup_failed", "Owned track identity is ambiguous")
 
@@ -1730,13 +1880,18 @@ class AbletonMCP(ControlSurface):
             raise ValueError("name is required")
         if action == "create_track":
             kind = params.get("kind", "midi")
-            if kind not in ("midi", "audio"):
-                raise ValueError("kind must be midi or audio")
+            if kind not in ("midi", "audio", "return"):
+                raise ValueError("kind must be midi, audio or return")
+            listed = "return" if kind == "return" else "track"
+            cleanup_owned = lambda owned: self._owned_track_cleanup(owned, listed)
             length = finite_number(params["clip_length"], "clip_length", .001, 65536) if "clip_length" in params else None
             if length is not None and (kind != "midi" or not self._song.scenes):
                 raise ValueError("Compound clip creation needs a MIDI track and an existing scene")
-            track = self._create_owned(lambda: self._song.tracks,
-                lambda: getattr(self._song, "create_" + kind + "_track")(-1), self._owned_track_cleanup)
+            if kind == "return":
+                track = self._create_owned(lambda: self._song.return_tracks, self._song.create_return_track, cleanup_owned)
+            else:
+                track = self._create_owned(lambda: self._song.tracks,
+                    lambda: getattr(self._song, "create_" + kind + "_track")(-1), cleanup_owned)
             try:
                 if name is not None: track.name = name
                 if length is not None:
@@ -1744,15 +1899,15 @@ class AbletonMCP(ControlSurface):
                     track.clip_slots[0].create_clip(length)
             except Exception as error:
                 try:
-                    self._owned_track_cleanup(track)
+                    cleanup_owned(track)
                 except Exception as cleanup_error:
                     raise CommandFailure("compound_create_failed", str(error), {"rollback_complete": False, "cleanup_error": str(cleanup_error)})
                 raise CommandFailure("compound_create_failed", str(error), {"rollback_requested": True})
             def report():
-                index = next((i for i, current in enumerate(self._song.tracks) if same_live_object(current, track)), None)
+                index = next((i for i, current in enumerate(self._track_list(listed)) if same_live_object(current, track)), None)
                 if index is None: raise CommandFailure("stale_target", "Created track disappeared")
-                return self._target_record(track, track_index=index, track_type="track")
-            return DeferredOperation(report, lambda failed: self._owned_track_cleanup(track) if failed else None)
+                return self._target_record(track, track_index=index, track_type=listed)
+            return DeferredOperation(report, lambda failed: cleanup_owned(track) if failed else None)
         if action in ("create_scene", "duplicate_scene", "delete_scene", "rename_scene"):
             if action != "create_scene": scene, index = self._resolve_scene(params)
             if action == "rename_scene":
@@ -2053,12 +2208,15 @@ class AbletonMCP(ControlSurface):
         if known is None or not same_live_object(known, obj):
             raise CommandFailure("stale_target", "Target identity changed; read the target again")
 
+    def _track_list(self, kind):
+        if not isinstance(kind, str) or kind not in TRACK_TYPES:
+            raise ValueError("track_type must be track, return or master")
+        return ((self._song.master_track,) if kind == "master" else
+                self._song.return_tracks if kind == "return" else self._song.tracks)
+
     def _resolve_track(self, params, require_identity=False):
         kind = params.get("track_type", "track")
-        if kind not in ("track", "return", "master"):
-            raise ValueError("track_type must be track, return or master")
-        tracks = ((self._song.master_track,) if kind == "master" else
-                  self._song.return_tracks if kind == "return" else self._song.tracks)
+        tracks = self._track_list(kind)
         index = strict_index(params.get("track_index", 0), "track_index", len(tracks))
         track = tracks[index]
         expected = params.get("expected_track_name")
@@ -2080,7 +2238,7 @@ class AbletonMCP(ControlSurface):
         target_id, clip_id = params.get("target_id"), params.get("clip_id")
         if target_id is None and clip_id is None:
             return
-        tracks = self._song.tracks
+        tracks = self._track_list(params.get("track_type", "track"))
         track = tracks[strict_index(params.get("track_index", 0), "track_index", len(tracks))]
         if target_id is not None:
             self._check_identity(track, target_id, True)
@@ -2815,7 +2973,7 @@ class AbletonMCP(ControlSurface):
     
     
     
-    def _load_instrument_or_effect(self, track_index, uri):
+    def _load_instrument_or_effect(self, track_index, uri, track_type="track"):
         """Load an instrument or effect onto a track by its browser URI.
 
         The command dispatcher above calls this method, but it was never
@@ -2825,11 +2983,12 @@ class AbletonMCP(ControlSurface):
         _load_browser_item does, so delegate to it; the only difference is the
         parameter name the MCP server uses ("uri" vs "item_uri").
         """
-        return self._load_browser_item(track_index, uri)
+        return self._load_browser_item(track_index, uri, track_type)
 
-    def _load_browser_item(self, track_index, item_uri):
-        strict_index(track_index, "track_index", len(self._song.tracks))
-        track = self._song.tracks[track_index]
+    def _load_browser_item(self, track_index, item_uri, track_type="track"):
+        tracks = self._track_list(track_type)
+        track = tracks[strict_index(track_index, "track_index", len(tracks))]
+        tracks_before = list(self._song.tracks)
         app = self.application()
         item = self._find_browser_item_by_uri(app.browser, item_uri)
         if item is None or not getattr(item, "is_loadable", False):
@@ -2846,14 +3005,24 @@ class AbletonMCP(ControlSurface):
             if same_live_object(view.selected_track, track):
                 view.selected_track = selected
         def step():
-            if not any(same_live_object(track, current) for current in self._song.tracks):
+            if not any(same_live_object(track, current) for current in self._track_list(track_type)):
                 raise CommandFailure("stale_target", "Load target disappeared")
             after = list(track.devices)
             changed = len(after) != len(before) or any(not same_live_object(a, b) for a, b in zip(after, before))
             if not changed and fingerprint(after) == old_values:
+                # Live answers an item the target cannot hold (an instrument on a
+                # return, say) by making a new track for it.
+                stray = [str(t.name) for t in self._song.tracks
+                         if not any(same_live_object(t, old) for old in tracks_before)]
+                if stray:
+                    raise CommandFailure(
+                        "loaded_elsewhere",
+                        "Live did not load the item on the requested track; it created a new track instead ("
+                        + ", ".join(stray) + "). Nothing was removed: undo takes the new track back if no other edit has followed",
+                        {"new_tracks": stray})
                 return _WAIT_FOR_TICK
             return {"loaded": True, "settled": True, "item_name": item.name,
-                    "track_name": track.name, "uri": item_uri,
+                    "track_name": track.name, "track_type": track_type, "uri": item_uri,
                     "new_devices": [d.name for d in after if not any(same_live_object(d, old) for old in before)]}
         try:
             view.selected_track = track

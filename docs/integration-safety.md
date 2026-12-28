@@ -7,6 +7,8 @@ Configuration accepts only `read_only` (a JSON boolean), `allow` and `saved_set_
 
 Without a configuration file, deletion is disabled, other categories are enabled, and deletion in saved or unknown sets is disabled. Enabling deletion requires `allow.delete: true`; saved-set deletion additionally requires `saved_set_allow.delete: true`. Existing public signatures are retained; destructive commands now honor this policy.
 
+`delete_device` is a delete. `fire_scene` is playback. `undo` and `redo` have their own category, `undo`: Live's undo history is shared with the user, so an undo can revert a manual edit as readily as one made through these tools, and Live does not report which step it took back. Set `allow.undo: false` to rule that out. `move_device`, `capture_midi` and creating a return track are structure; `set_track_color` is an edit.
+
 New guarded writes use opaque IDs from `get_target_identity` or feature read responses. IDs are local to one script instance, bounded to 4096 retained objects and invalidated on script shutdown. Re-read after an identity mismatch or eviction. Names and indices alone are insufficient for these writes. Live proxy equality is used rather than Python wrapper identity.
 
 Batched setters preflight every field and snapshot before writing, use tolerance for numeric readback, and report rollback failures explicitly. Live does not guarantee transactional property writes; an error with `rollback_complete: false` requires inspecting the set before further edits. Automation replacement, warp/loop writes and render/resampling remain deferred.

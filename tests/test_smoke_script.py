@@ -11,8 +11,9 @@ _SPEC.loader.exec_module(smoke_live)
 
 
 class FakeLive:
-    def __init__(self, version=EXPECTED_REMOTE_SCRIPT_VERSION, drop_notes=0, allow_delete=False):
+    def __init__(self, version=EXPECTED_REMOTE_SCRIPT_VERSION, drop_notes=0, allow_delete=False, kept_color=None):
         self.version, self.drop_notes, self.allow_delete = version, drop_notes, allow_delete
+        self.kept_color = kept_color
         self.notes, self.sent = [], []
 
     def __call__(self, command, params=None):
@@ -39,6 +40,9 @@ class FakeLive:
             return {}
         if command == "get_clip_notes":
             return {"notes": self.notes}
+        if command == "set_track_color":
+            kept = params["color_index"] if self.kept_color is None else self.kept_color
+            return {"color_index": kept, "color": "#ff0000"}
         raise AssertionError(command)
 
 
@@ -73,3 +77,15 @@ def test_delete_targets_the_created_track():
     live = FakeLive(allow_delete=True)
     assert _run(live, write=True).failures == 0
     assert live.sent[-1] == ("edit_structure", {"action": "delete_track", "track_index": 2, "target_id": "t9"})
+
+
+def test_write_run_colours_the_scratch_track_it_created():
+    live = FakeLive()
+    assert _run(live, write=True).failures == 0
+    [colour] = [params for command, params in live.sent if command == "set_track_color"]
+    assert (colour["track_index"], colour["target_id"]) == (2, "t9")
+
+
+def test_colour_that_live_did_not_keep_fails():
+    live = FakeLive(kept_color=0)
+    assert _run(live, write=True).failures == 1

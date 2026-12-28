@@ -53,10 +53,17 @@ DESCRIPTIONS = {
     "get_simpler": "Read supported Simpler controls. Other device classes are rejected.",
     "edit_simpler": "Guarded Simpler control edit. Give at least one of voices, retrigger, playback_mode. Sample replacement/warp editing is deferred.",
     "get_structure": "Read bounded tracks/scenes with stable target IDs. Read slot/clip identities using get_target_identity.",
-    "edit_structure": "Guarded structural edit, chosen by action. Track actions need track_index and target_id; scene actions need scene_index and scene_id; clip actions need the track fields plus clip_index and clip_id. duplicate_clip also needs destination_index and destination_slot_id for an empty slot. create_track and create_scene append only. Deletion is disabled by default in the safety policy. No arbitrary LOM properties.",
+    "edit_structure": "Guarded structural edit, chosen by action. Track actions need track_index and target_id; scene actions need scene_index and scene_id; clip actions need the track fields plus clip_index and clip_id. duplicate_clip also needs destination_index and destination_slot_id for an empty slot. create_track and create_scene append only; create_track with kind return adds a return track (track_type return in the result). Deletion is disabled by default in the safety policy. No arbitrary LOM properties.",
     "get_track_routing": "Read current/available audio or MIDI routing names. Unsupported routes are reported explicitly.",
     "set_track_routing": "Guarded routing edit using exact available names from get_track_routing. Change a type and its dependent channel in separate calls with a read in between; unsafe compound requests fail before any write.",
     "get_mixer_state": "Read one track/return/master mixer and its target_id. Pan and dB displays are separate; silence is JSON null plus silence=true.",
+    "fire_scene": "Launch a scene, identified by scene_index and scene_id from get_structure. Launch follows Live's quantization, so the result is fire_requested, not proof that clips are playing yet.",
+    "undo": "Undo the last step in Live's undo history. That history is shared: the last step may be an edit the user made by hand, not one made through these tools, and Live does not say which. Fails when there is nothing to undo. Re-read anything you rely on afterwards; target IDs of undone objects go stale.",
+    "redo": "Redo the step most recently undone in Live's undo history, whoever undid it (these tools or the user). Fails when there is nothing to redo.",
+    "delete_device": "Delete one device from a track, return, master or rack chain, identified by device_path and device_id from get_device_chain. Disabled by default in the safety policy. Returns the devices left in that chain with their new paths.",
+    "move_device": "Reorder a device within its own chain (track, return, master or one rack chain). destination_index is the index the device should end up at. Returns where Live actually put it (Live keeps MIDI effects before the instrument and audio effects after) and the chain's new order; paths of the other devices change, IDs do not.",
+    "set_track_color": "Set a track's colour. Give exactly one of color ('#RRGGBB') or color_index (0..69, Live's palette). Live snaps RGB to its nearest palette colour; the result reports the colour kept.",
+    "capture_midi": "Capture MIDI: turn what was just played on armed or input-monitored MIDI tracks into a clip, as Live's Capture MIDI button does. Fails when Live has nothing to capture. Returns the new clips; in an empty set Live also sets the tempo.",
     "set_track_mixer": "Guarded mixer edit. Give volume (parameter units) or volume_db, not both. Every field is preflighted; failures report rollback status.",
 }
 
@@ -134,6 +141,28 @@ def register_tools(mcp, get_connection):
     @tool
     async def stop_all_clips() -> str:
         return await send("stop_all_clips")
+
+    @tool
+    async def fire_scene(
+        scene_index: Annotated[int, Field(description="Scene index from get_structure (0-based).")],
+        scene_id: Annotated[str, Field(description="That scene's target_id from get_structure.")],
+    ) -> str:
+        return await send("fire_scene", scene_index=scene_index, scene_id=scene_id)
+
+    @tool
+    async def undo() -> str:
+        return await send("undo")
+
+    @tool
+    async def redo() -> str:
+        return await send("redo")
+
+    @tool
+    async def capture_midi(
+        destination: Annotated[Optional[Literal["auto", "session", "arrangement"]], Field(
+            description="Where the captured clip goes (default auto: the view Live is showing).")] = None,
+    ) -> str:
+        return await send("capture_midi", destination=destination)
 
     # ── overviews and search ─────────────────────────────────────────────────
     @tool
@@ -264,6 +293,37 @@ def register_tools(mcp, get_connection):
             device_path=device_path, device_id=device_id, voices=voices, retrigger=retrigger,
             playback_mode=playback_mode, expected_class=expected_class)
 
+    @tool
+    async def delete_device(
+        track_index: TrackIndex,
+        target_id: TargetId,
+        device_path: DevicePath,
+        device_id: DeviceId,
+        track_type: TrackKind = "track",
+        expected_track_name: ExpectedTrackName = None,
+        expected_class: ExpectedClass = None,
+    ) -> str:
+        return await send(
+            "delete_device", track_index=track_index, track_type=track_type, target_id=target_id,
+            device_path=device_path, device_id=device_id,
+            expected_track_name=expected_track_name, expected_class=expected_class)
+
+    @tool
+    async def move_device(
+        track_index: TrackIndex,
+        target_id: TargetId,
+        device_path: DevicePath,
+        device_id: DeviceId,
+        destination_index: Annotated[int, Field(description="Index within the same chain that the device should end up at (0-based).")],
+        track_type: TrackKind = "track",
+        expected_track_name: ExpectedTrackName = None,
+        expected_class: ExpectedClass = None,
+    ) -> str:
+        return await send(
+            "move_device", track_index=track_index, track_type=track_type, target_id=target_id,
+            device_path=device_path, device_id=device_id, destination_index=destination_index,
+            expected_track_name=expected_track_name, expected_class=expected_class)
+
     # ── structure ────────────────────────────────────────────────────────────
     @tool
     async def edit_structure(
@@ -276,7 +336,7 @@ def register_tools(mcp, get_connection):
         clip_id: Annotated[Optional[str], Field(description="That clip's target_id from get_target_identity.")] = None,
         destination_index: Annotated[Optional[int], Field(description="duplicate_clip: empty slot on the same track to copy into.")] = None,
         destination_slot_id: Annotated[Optional[str], Field(description="duplicate_clip: that slot's slot_id from get_target_identity.")] = None,
-        kind: Annotated[Optional[Literal["midi", "audio"]], Field(description="create_track only (default midi).")] = None,
+        kind: Annotated[Optional[Literal["midi", "audio", "return"]], Field(description="create_track only (default midi). return creates a return track.")] = None,
         name: Annotated[Optional[str], Field(description="New name, at most 256 characters. Required for rename_*, optional for create_*.")] = None,
         clip_length: Annotated[Optional[float], Field(description="create_track with kind midi: also create a clip of this many beats in the first slot.")] = None,
         expected_track_name: ExpectedTrackName = None,
@@ -307,6 +367,19 @@ def register_tools(mcp, get_connection):
             "set_track_routing", track_index=track_index, track_type=track_type, target_id=target_id,
             input_type=input_type, input_channel=input_channel, output_type=output_type,
             output_channel=output_channel, expected_track_name=expected_track_name)
+
+    @tool
+    async def set_track_color(
+        track_index: TrackIndex,
+        target_id: TargetId,
+        color: Annotated[Optional[str], Field(description="'#RRGGBB'. Live keeps the nearest palette colour.")] = None,
+        color_index: Annotated[Optional[int], Field(description="Index into Live's colour palette, 0..69.")] = None,
+        track_type: TrackKind = "track",
+        expected_track_name: ExpectedTrackName = None,
+    ) -> str:
+        return await send(
+            "set_track_color", track_index=track_index, track_type=track_type, target_id=target_id,
+            color=color, color_index=color_index, expected_track_name=expected_track_name)
 
     @tool
     async def get_mixer_state(track_index: TrackIndex = 0, track_type: TrackKind = "track") -> str:
