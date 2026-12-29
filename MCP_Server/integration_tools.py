@@ -49,8 +49,12 @@ ExpectedClass = Annotated[Optional[str], Field(description="Optional extra check
 # Tools that are carried out by this server through many script commands,
 # rather than being one script command of the same name.
 SERVER_SIDE_TOOLS = frozenset(("audit_session", "build_session", "measure_levels", "stage_levels", "stage_loudness",
+                              "save_set", "export_audio", "export_session",
                               "measure_audio_file", "check_audio_file", "compare_audio_files", "check_exports", "capture_audio",
                               "prepare_audio_file", "check_file_names", "licence_log", "vital_patch"))
+
+KEYS_NOTE = ("Keys go to the Live machine's desktop: Live is brought to the front and nothing is pressed unless the window in front "
+             "is Live's and the one expected. Windows only so far, and off unless the MCP server runs with ABLETON_MCP_KEYS=on.")
 
 # prepare_audio_file: the function in ears.prepare, what it reads, and the fields that go with it (the first ones are needed).
 PREPARE_ACTIONS = {
@@ -278,6 +282,22 @@ DESCRIPTIONS = {
         "off_by_db and status ok, set, off, silent (nothing sounded), stuck (with the reason) or missing. "
         "A level that does not follow its gain is reported, not chased. audit_session and build_session do not "
         "measure levels."),
+    "save_set": (
+        "Save the open Live set, by sending Live the save key (Live has no call that saves). " + KEYS_NOTE + " Refuses a set that "
+        "has never been saved (the key would open a dialog) and any moment when Live shows a window besides its main one. "
+        "Returns saved and the set's name; unchanged when there was nothing to save."),
+    "export_audio": (
+        "Export a stretch of the Arrangement to a new WAV file, by driving Live's export dialog with keys (Live has no call "
+        "that exports). " + KEYS_NOTE + " Give path as a full path on the Live machine (C:\\...\\name.wav; never an existing "
+        "file), start and length in beats. The stretch is marked with the loop brace, which is put back; the dialog's own "
+        "settings (rendered track, sample rate, bit depth, normalise) are used as they were last left, so set them once by "
+        "hand and check the result with check_audio_file. Refuses while Live plays. The call lasts as long as the export. "
+        "If a window nobody expected shows, nothing more is pressed and it is named."),
+    "export_session": (
+        "Export every file of a session spec that has a stretch (exports[].from and to) and is not in the folder yet, each "
+        "as export_audio does. " + KEYS_NOTE + " Give exactly one of spec_path or spec, and the folder as a full Windows path "
+        "or under /mnt/c. Stops at the first export Live does not carry out. Reports per file: exported, present, "
+        "no stretch (yours to make), stopped (with the reason) or not tried. Check the files with check_exports."),
     "stage_loudness": (
         "Compare how loud the master is with the loudness target its session spec gives it (master.loudness: "
         "{lufs, from, seconds, capture}; docs/session-spec.md). Give exactly one of spec_path or spec. Loudness "
@@ -877,6 +897,58 @@ def register_tools(mcp, get_connection):
         from . import session_builder
         return await run_session(lambda parsed, send_command: session_builder.loudness(parsed, send_command, apply=bool(apply)),
                                  spec_path, spec, needs=("batch", "get_structure", "record_arrangement"))
+
+    # ── keys on the Live machine ─────────────────────────────────────────────
+    async def with_keys(work) -> str:
+        from . import live_keys
+        if os.environ.get("ABLETON_MCP_KEYS", "").strip().lower() not in ("on", "1", "true", "yes"):
+            raise ToolError("Saving and exporting press keys on the Live machine's desktop, which is off by default. To allow it, "
+                            "run the MCP server with ABLETON_MCP_KEYS=on. Nothing was pressed.")
+        try:
+            return json.dumps(await asyncio.to_thread(work, live_keys, live_keys.desktop()), allow_nan=False)
+        except live_keys.Refused as error:
+            raise ToolError(str(error)) from None
+
+    @tool
+    async def save_set() -> str:
+        return await with_keys(lambda live_keys, desktop: live_keys.save(desktop))
+
+    @tool
+    async def export_audio(
+        path: Annotated[str, Field(description="The new file, as a full path on the Live machine ending in .wav, e.g. C:\\Music\\Out\\T1.wav.")],
+        start: Annotated[float, Field(description="Song beat the export starts at.")],
+        length: Annotated[float, Field(description="How many beats to export.")],
+    ) -> str:
+        from .script_handshake import require_capability
+        missing = require_capability("set_arrangement_loop")
+        if missing:
+            raise ToolError(missing)
+        connection = get_connection()
+        return await with_keys(lambda live_keys, desktop: live_keys.export(desktop, connection.send_command, path, start, length))
+
+    @tool
+    async def export_session(
+        spec_path: SpecPath = None, spec: SpecObject = None,
+        folder: Annotated[Optional[str], Field(description="Where the files go: a full Windows path, or one under /mnt/c.")] = None,
+    ) -> str:
+        from . import session_builder
+        from .script_handshake import require_capability
+        if (spec_path is None) == (spec is None) or not folder:
+            raise ToolError("Give exactly one of spec_path or spec, and the folder; nothing was sent.")
+        try:
+            parsed = session_builder.load_spec(spec_path) if spec is None else session_builder.parse_spec(spec)
+        except session_builder.SpecError as error:
+            raise ToolError(str(error) + ". Nothing was sent to Live.") from None
+        missing = require_capability("set_arrangement_loop")
+        if missing:
+            raise ToolError(missing)
+        connection = get_connection()
+        def work(live_keys, desktop):
+            try:
+                return session_builder.export_files(parsed, connection.send_command, folder, desktop)
+            except session_builder.Refused as error:
+                raise live_keys.Refused(str(error))
+        return await with_keys(work)
 
     # ── audio files ──────────────────────────────────────────────────────────
     async def with_ears(work) -> str:

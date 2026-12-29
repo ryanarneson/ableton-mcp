@@ -705,8 +705,14 @@ def parse_spec(data):
     files = set()
     for index, export in check.items(data.get("exports", []), "exports"):
         where = "exports[%d]" % index
-        if not check.keys(export, where, ("name", "file", "expect"), ("name", "file", "expect")):
+        if not check.keys(export, where, ("name", "file", "expect", "from", "to"), ("name", "file", "expect")):
             continue
+        if ("from" in export) != ("to" in export):
+            check.bad(where, "from and to go together: the stretch of the Arrangement the file is exported from")
+        elif "from" in export:
+            good = [check.time(export[key], "%s.%s" % (where, key), nominal) for key in ("from", "to")]
+            if all(good) and beats(export["to"], nominal) <= beats(export["from"], nominal):
+                check.bad(where + ".to", "must be after from")
         if "name" in export:
             check.text(export["name"], where + ".name")
         if "file" in export and check.text(export["file"], where + ".file"):
@@ -1961,6 +1967,68 @@ def exports(spec, folder):
     return {"spec": spec["name"], "complete": all(row["status"] == "ok" for row in rows), "folder": folder, "exports": rows}
 
 
+def export_files(spec, send, folder, desktop, sleep=None, exists=None, size=None, folder_exists=None, clock=None):
+    """Export each file of the spec that has a stretch (from, to) and is not in
+    `folder` yet, by driving Live's export dialog with keys. The dialog's own
+    settings are used as they are. Stops at the first export Live does not
+    carry out. Checking the files is the exports action."""
+    import os
+    from . import live_keys
+    mounted = re.match(r"^/mnt/([a-z])/(.*)$", folder or "")
+    if mounted:
+        folder = "%s:\\%s" % (mounted.group(1).upper(), mounted.group(2).replace("/", "\\"))
+    if not re.match(r"^[A-Za-z]:\\", folder or ""):
+        raise Refused(["the folder must be one Live's machine can be told, as a full Windows path (C:\\...) or under /mnt/c; got %r" % folder])
+    folder = folder.rstrip("\\")
+    if not any("from" in export for export in spec["exports"]):
+        raise Refused(["no export of the spec has a from and to, so there is nothing to export; give each file its stretch"])
+    kinds = dict(sleep=sleep or time.sleep, exists=exists, size=size, folder_exists=folder_exists, clock=clock or time.monotonic)
+    check = exists or (lambda found: os.path.exists(live_keys._local(found)))
+    tempo = spec["tempo"] or float(send("get_transport", {})["tempo"])
+    rows, stopped = [], False
+    for export in spec["exports"]:
+        row = {"name": export["name"], "file": export["file"]}
+        path = "%s\\%s" % (folder, export["file"])
+        if "from" not in export:
+            row["status"] = "no stretch"
+        elif check(path):
+            row["status"] = "present"
+        elif stopped:
+            row["status"] = "not tried"
+        else:
+            start = beats(export["from"], tempo)
+            length = beats(export["to"], tempo) - start
+            row.update(from_beat=start, to_beat=start + length)
+            try:
+                live_keys.export(desktop, send, path, start, length, **kinds)
+                row["status"] = "exported"
+            except live_keys.Refused as error:
+                row.update(status="stopped", reason=str(error))
+                stopped = True
+        rows.append(row)
+    return {"spec": spec["name"], "folder": folder, "exports": rows,
+            "complete": all(row["status"] in ("exported", "present") for row in rows)}
+
+
+def describe_export_files(report):
+    """An export run as lines a person can read."""
+    lines = ["%s: %s (into %s)" % (report["spec"] or "session", "every file is there" if report["complete"] else "NOT every file is there yet",
+                                    report["folder"])]
+    for row in report["exports"]:
+        label = "%s (%s)" % (row["name"], row["file"])
+        if row["status"] == "exported":
+            lines.append("  exported %s: beats %g to %g" % (label, row["from_beat"], row["to_beat"]))
+        elif row["status"] == "present":
+            lines.append("  there    %s" % label)
+        elif row["status"] == "no stretch":
+            lines.append("  by hand  %s: the spec gives it no from and to" % label)
+        elif row["status"] == "stopped":
+            lines.append("  STOPPED  %s: %s" % (label, row["reason"]))
+        else:
+            lines.append("  waiting  %s: not tried after the stop above" % label)
+    return "\n".join(lines)
+
+
 def describe_exports(report):
     """An exports report as lines a person can read."""
     lines = ["%s: exports %s (in %s)" % (report["spec"] or "session", "pass" if report["complete"] else "do NOT pass yet", report["folder"])]
@@ -2003,22 +2071,23 @@ def describe(report):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Build the open Live set from a session spec, or audit it against one.")
-    parser.add_argument("action", choices=("audit", "build", "check", "levels", "loudness", "exports"),
+    parser.add_argument("action", choices=("audit", "build", "check", "levels", "loudness", "exports", "export"),
                         help="audit: compare, change nothing. build: write what differs. check: only check the spec file. "
                              "levels: play the spec's measure window and compare each track's peak with its target. "
                              "loudness: record the master's loudness window and compare it with the target. "
+                             "export: make the files of the spec that have a from and to, by driving Live's export dialog (Windows). "
                              "exports: measure the exported files the spec lists (no Live needed).")
     parser.add_argument("spec", help="path to the spec (JSON)")
     parser.add_argument("--target", help="a named Live from targets.json (default: ABLETON_TARGET or this machine)")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
     parser.add_argument("--set", action="store_true", help="with levels: turn each track's gain device to reach its target; "
                         "with loudness: turn the master's gain device")
-    parser.add_argument("--folder", help="with exports: the folder the exported files are in (default: the spec's own folder)")
+    parser.add_argument("--folder", help="with exports and export: the folder the exported files are in or go to (default: the spec's own folder)")
     options = parser.parse_args(argv)
     if options.set and options.action not in ("levels", "loudness"):
         parser.error("--set goes with the levels and loudness actions")
-    if options.folder and options.action != "exports":
-        parser.error("--folder goes with the exports action")
+    if options.folder and options.action not in ("exports", "export"):
+        parser.error("--folder goes with the exports and export actions")
     try:
         spec = load_spec(options.spec)
         if options.action == "check":
@@ -2033,6 +2102,15 @@ def main(argv=None):
             os.environ["ABLETON_TARGET"] = options.target
         from . import server
         connection = server.get_ableton_connection()
+        if options.action == "export":
+            from . import live_keys
+            try:
+                report = export_files(spec, connection.send_command, options.folder or os.path.dirname(os.path.abspath(options.spec)),
+                                      live_keys.desktop())
+            except live_keys.Refused as error:
+                raise Refused([str(error)])
+            print(json.dumps(report, indent=2) if options.json else describe_export_files(report))
+            return 0 if report["complete"] else 1
         if options.action == "levels":
             report = levels(spec, connection.send_command, apply=options.set)
         elif options.action == "loudness":

@@ -114,6 +114,7 @@ ROUTING_FIELDS = (("input_type", "input_routing_type"), ("input_channel", "input
 INTEGRATION_COMMANDS = {
     "get_transport": ("_cmd_get_transport", False),
     "set_song_settings": ("_cmd_set_song_settings", True),
+    "set_arrangement_loop": ("_cmd_set_arrangement_loop", True),
     "jump_to_cue": ("_cmd_jump_to_cue", True),
     "stop_all_clips": ("_cmd_stop_all_clips", True),
 
@@ -2175,6 +2176,25 @@ class AbletonMCP(ControlSurface):
                 if key == "root_note" and value > 11: raise ValueError("root_note must be 0..11")
             changes.append((self._song, key, value))
         return self._transaction(changes, lambda: self._cmd_get_transport({}))
+
+    def _cmd_set_arrangement_loop(self, params):
+        """Move the Arrangement's loop brace, and say where it was so it can be put back."""
+        if not params or set(params) - {"start", "length", "on"}:
+            raise ValueError("Give start, length or on (and nothing else)")
+        song = self._song
+        if "on" in params and type(params["on"]) is not bool:
+            raise ValueError("on must be true or false")
+        start = finite_number(params["start"], "start", 0, 1e9) if "start" in params else None
+        length = finite_number(params["length"], "length", MIN_ARRANGEMENT_CLIP_LENGTH, 1e9) if "length" in params else None
+        if getattr(song, "is_playing", False):
+            raise ValueError("Stop playback first: the loop is not moved while Live is playing")
+        was = {"loop": bool(song.loop), "loop_start": float(song.loop_start), "loop_length": float(song.loop_length)}
+        changes = []
+        if start is not None: changes.append((song, "loop_start", start))
+        if length is not None: changes.append((song, "loop_length", length))
+        if "on" in params: changes.append((song, "loop", params["on"]))
+        return self._transaction(changes, lambda: {"loop": bool(song.loop), "loop_start": float(song.loop_start),
+                                                   "loop_length": float(song.loop_length), "was": was})
 
     def _cmd_jump_to_cue(self, params):
         cues = self._song.cue_points
