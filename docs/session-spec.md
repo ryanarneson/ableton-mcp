@@ -85,11 +85,54 @@ A track of the wrong kind that already has the name is reported and left as it i
 | `properties` | `{"setting": value}` for settings that are not parameters, as `get_device_properties` lists them. Text chooses an option by name |
 | `sidechain` | `{"from": track name, "channel": "Post FX", "on": true}` |
 
-A missing device is inserted at the end of the chain and named. A device that is present but in the wrong order is reported, not moved. Devices inside racks are not covered.
+A missing device is inserted at the end of the chain and named. A device that is present but in the wrong order is reported, not moved. Devices inside racks are not set one by one; a whole rack is built as described under Racks.
 
 Parameter names are Live's, not the labels on the device: Utility's gain is `Output`. A name the device does not have is reported together with the names it does have.
 
 A plugin's parameters are whatever the plugin publishes to Live. Many publish none until they are configured in the plugin's own window, so plugin settings mostly belong in `manual`.
+
+## Racks
+
+Live's API cannot map a macro. A rack is therefore built from one you saved once by hand: its chains and devices as you made them, with no macros mapped. The build writes a new preset beside it with the mappings, loads that, and stores the variations.
+
+```json
+{"rack": "Presets/Instruments/Instrument Rack/DRN_Tension source.adg",
+ "name": "DRN_Tension",
+ "macros": [
+   {"index": 0, "name": "Chain", "targets": [{"path": [], "parameter": "ChainSelector", "min": 0, "max": 3}]},
+   {"index": 2, "name": "Level", "targets": [{"path": [0, "mixer"], "parameter": "Volume", "min": 0.25, "max": 1},
+                                             {"path": [1, "mixer"], "parameter": "Volume", "min": 0.25, "max": 1}]}],
+ "variations": [
+   {"name": "T1", "macros": {"Chain": "0", "Level": "-4.0 dB"}},
+   {"name": "T7", "macros": {"Chain": "3"}}]}
+```
+
+### Preparing the saved rack
+
+Done once for each rack layout (its chains and the devices in them), not for each track:
+
+1. Build the rack in Live: the chains, their names and zones, and the devices in each chain with their patches. Map no macros.
+2. For each third-party plugin parameter a macro will move: click Configure on the plugin's title bar, move that control in the plugin's window so it appears in Live's device panel, and click Configure again.
+3. Save the rack with the disk icon on its title bar and press Enter in the browser. Saving the set does not write the preset.
+4. Read it with the `rack_preset` tool (action `read`) to see the paths and parameter names the mappings use. A plugin parameter is listed as `id:<number>` with `live_parameter_index`, its place in the plugin's parameter list in Live.
+
+The same saved rack can be used on any number of tracks and in any number of specs, each with its own `name`, mappings and variations. A different layout or a different plugin needs its own saved rack.
+
+| Field | Value |
+|---|---|
+| `rack` | the saved rack, as `Presets/.../name.adg` in Live's User Library. It is never changed |
+| `name` | the built preset's file name, and the name the rack has on the track and is found by. Not the saved rack's own name |
+| `macros` | the mappings, as the `rack_preset` tool takes them, each with a `name`. Read the saved rack with `rack_preset` (action `read`) for the paths, parameter names and file units to use |
+| `variations` | macro variations in order: `{"name", "macros": {macro name: value}}`. Text is a value as the macro shows it in Live (`"-4.0 dB"`); a number is the macro's own position, 0 to 127. A macro left out is not stored in that variation |
+| `parameters` | macro positions to set after loading, by macro name, as for any device |
+
+Notes:
+
+- A third-party plugin's parameter can only be mapped if it was Configured in Live before the rack was saved. Save a preset with the disk icon and Enter; saving the set does not update it.
+- A text value is found by loading the rack, setting the macro and reading its position back, then writing the file again with the variations. An instrument rack is then loaded over itself, so the rack on the track has the variations with their names. An effect rack is not loaded twice (that would add a second one): its variations are stored through Live, which cannot name them, and the names are in the preset file only. The report says so.
+- A rack that is already on the track is not rebuilt. If it holds another number of variations than the spec, that is reported; delete the rack and build again.
+- The mappings and variation values of a rack already on the track are not compared with the spec.
+- A rack holding large plugins can take most of a minute to load.
 
 ## Automation
 

@@ -38,6 +38,10 @@ class FakeSet:
         self.watched, self.measured_while_playing = None, False
         self.plugin_device_names = {}  # a plugin's device can be called something other than its browser entry
         self.sent, self.fail_on, self._next = [], {}, 0
+        # Rack presets in the User Library: relative path -> {kind, macros, variations}.
+        self.rack_files = {}
+        self.macro_spans = {}          # macro name -> (low, high, unit): what its display reads at 0 and at 127
+        self.browser_lag = 0           # how many times the browser is read before a new file is listed
 
     # ── building blocks ──────────────────────────────────────────────────────
     def _id(self):
@@ -82,7 +86,8 @@ class FakeSet:
         return [(command, params) for command, params in self.sent if not names or command in names]
 
     def writes(self):
-        return [command for command, _ in self.sent if command != "batch" and not command.startswith(("get_", "find_"))]
+        return [command for command, params in self.sent if command != "batch" and not command.startswith(("get_", "find_"))
+                and not (command == "rack_preset" and params.get("action") == "read")]
 
     # ── answering ────────────────────────────────────────────────────────────
     def _list(self, params):
@@ -143,6 +148,8 @@ class FakeSet:
 
     def _properties(self, device, index):
         items = []
+        if "variations" in device:
+            items.append({"name": "variation_count", "value": len(device["variations"]), "type": "integer"})
         for name, value in sorted(device["properties"].items()):
             item = {"name": name, "value": value, "type": "boolean" if isinstance(value, bool) else "integer"}
             if name in device["options"]:
@@ -317,8 +324,57 @@ class FakeSet:
                  for name in params["names"]]
         return {"plugins": found, "missing": [p["name"] for p in found if not p["found"]], "complete": True}
 
+    def _do_rack_preset(self, params):
+        if params["source"] not in self.rack_files:
+            raise RuntimeError("%s does not exist in the User Library" % params["source"])
+        source = self.rack_files[params["source"]]
+        if params["action"] == "read":
+            return copy.deepcopy(source)
+        folder = params["source"].rsplit("/", 1)[0]
+        path = "%s/%s.adg" % (folder, params["name"])
+        if path in self.rack_files and not params.get("replace"):
+            raise RuntimeError("%s already exists; pass replace to write over it" % path)
+        for variation in params.get("variations") or []:
+            assert all(isinstance(item["value"], (int, float)) and 0 <= item["value"] <= 127 for item in variation["values"])
+        made = {"kind": source["kind"], "macros": copy.deepcopy(params.get("macros") or source["macros"]),
+                "variations": copy.deepcopy(params.get("variations") or source["variations"])}
+        if path not in self.rack_files:
+            self._unlisted = self.browser_lag
+        self.rack_files[path] = made
+        return dict(copy.deepcopy(made), path=path, file_name=params["name"] + ".adg", browser_path="user_library/" + folder)
+
+    def _do_get_browser_items_at_path(self, params):
+        folder = params["path"][len("user_library/"):]
+        if getattr(self, "_unlisted", 0) > 0:
+            self._unlisted -= 1
+            return {"items": []}
+        return {"items": [{"name": path.rsplit("/", 1)[1], "uri": "rack:" + path, "is_loadable": True}
+                          for path in self.rack_files if path.rsplit("/", 1)[0] == folder]}
+
+    def _do_edit_rack(self, params):
+        track, device = self._device_at(params, True)
+        assert params["action"] == "store_variation"
+        device["variations"].append(dict((p["name"], p["value"]) for p in device["parameters"][1:]))
+        device["variation_names"].append(None)                  # Live's API cannot name one
+        return {"variation_count": len(device["variations"])}
+
     def _do_load_browser_item(self, params):
         track = self._list(params)[params["track_index"]]
+        if params["item_uri"].startswith("rack:"):
+            path = params["item_uri"][5:]
+            made = self.rack_files[path]
+            names = dict((macro["index"], macro.get("name", "Macro %d" % (macro["index"] + 1))) for macro in made["macros"])
+            device = self._device(path.rsplit("/", 1)[1][:-4], made["kind"] + "GroupDevice",
+                                  [("Device On", 1.0, 0, 1, None)] + [(names.get(i, "Macro %d" % (i + 1)), 0.0, 0, 127, None) for i in range(8)])
+            device["variation_names"] = [variation["name"] for variation in made["variations"]]
+            device["variations"] = [dict((names[item["macro"]], item["value"]) for item in variation["values"]) for variation in made["variations"]]
+            old = [index for index, found in enumerate(track["devices"]) if found["class_name"] == "InstrumentGroupDevice"]
+            if made["kind"] == "Instrument" and old:
+                device["id"] = track["devices"][old[0]]["id"]   # seen in Live 12.4.1: the rack that takes its place answers to the same identity
+                track["devices"][old[0]] = device               # a new instrument takes the place of the one there
+            else:
+                track["devices"].append(device)
+            return {"loaded": True, "new_devices": [device["name"]]}
         name = next(name for name, uri in self.plugins.items() if uri == params["item_uri"])
         track["devices"].append(self._device(self.plugin_device_names.get(name, name), "PluginDevice", PLUGIN_PARAMETERS))
         return {"loaded": True, "new_devices": [name]}
@@ -327,7 +383,11 @@ class FakeSet:
         track, device = self._device_at(params, True)
         self._fixed(track, ("device", params["device_path"][0], params["parameter_index"]))
         parameter = device["parameters"][params["parameter_index"]]
-        value = params["value"] if "value" in params else _number(params["display_value"], parameter["unit"] or "")
+        if "display_value" in params and parameter["name"] in self.macro_spans and "variations" in device:
+            low, high, unit = self.macro_spans[parameter["name"]]
+            value = 127.0 * (_number(params["display_value"], unit) - low) / (high - low)
+        else:
+            value = params["value"] if "value" in params else _number(params["display_value"], parameter["unit"] or "")
         if not parameter["min"] <= value <= parameter["max"]:
             raise RuntimeError("parameter is outside the supported range")
         parameter["value"] = value

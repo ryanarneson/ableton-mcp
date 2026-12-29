@@ -96,6 +96,30 @@ DESCRIPTIONS = {
         "names in Live's API. set_chain_selector sets the chain selector to value (0..127). Macro knobs are "
         "ordinary parameters: set them with set_device_parameter_value. Mapping a macro to a parameter is not "
         "possible through Live's API. The result lists chains, macros and variation counts."),
+    "rack_preset": (
+        "Give a rack macro mappings, which Live's scripting interface cannot do, by way of a preset file. The "
+        "rack must first be saved as a preset in Live (the disk icon on the rack), which puts a .adg file in "
+        "the User Library. source is that file as Presets/.../name.adg. action read lists what the file holds: "
+        "chains, each device with its path ([chain, device]; [] is the rack itself, [chain, 'mixer'] a chain's "
+        "volume and pan; a rack inside has a longer path) and its parameters with value, min and max, and what "
+        "each macro already moves. Parameter names and units are the file's, not the ones get_device_chain "
+        "shows (a Utility's gain is 'Gain' as a plain factor, not 'Output' in dB), so read before you write. "
+        "A third-party plugin lists only the parameters that were Configured in Live before the rack was saved, "
+        "and the file has no names for them: each is 'id:<the plugin's own number>' with live_parameter_index, "
+        "its place in the parameter list get_device_chain shows for that plugin in Live, which is how to tell "
+        "which is which; they run 0 to 1, and 'On' is the plugin's switch. action write makes a "
+        "copy called name beside the source with macros mapped: each is {index 0-15, name, targets: [{path, "
+        "parameter, min, max}]}; min and max are in the file's units and left out mean the range the file "
+        "has; a switch takes no range; 'ChainSelector' on the rack's own path selects chains. A macro of a rack "
+        "inside takes rack: that rack's path. variations writes the rack's named macro variations, replacing "
+        "any there: each is {name, values: [{macro, value}]} with value the macro's own 0 to 127, not the "
+        "mapped parameter's units (to find the macro value for a unit, load the rack and set the macro by "
+        "display_value). The source is never changed and an existing file is replaced "
+        "only with replace. The result gives browser_path and file_name: Live's browser shows the new file a "
+        "few seconds later; load it with load_instrument_or_effect, then move each macro to its ends with "
+        "set_device_parameter_value and read the display to confirm the mapping. A mapped parameter follows "
+        "its macro from the moment the rack loads. The file format is Live's own and unofficial: checked "
+        "with Live 12.4."),
     "get_device_properties": (
         "Read the settings of a device that are not automatable parameters, with their types and, for choices, "
         "the list of options: for example Roar's routing_mode_index, Shifter's pitch_mode_index, Spectral "
@@ -710,6 +734,19 @@ def register_tools(mcp, get_connection):
         from . import session_builder
         return await run_session(lambda parsed, send_command: session_builder.levels(parsed, send_command, apply=bool(apply)),
                                  spec_path, spec, needs=("batch", "get_structure", "watch_meters"))
+
+    @tool
+    async def rack_preset(
+        action: Annotated[Literal["read", "write"], Field(description="read lists what a rack preset holds; write makes a copy with macro mappings.")],
+        source: Annotated[str, Field(description="The saved rack preset in Live's User Library, as Presets/.../name.adg.")],
+        name: Annotated[Optional[str], Field(description="With write: the new preset's file name, without .adg. It is written beside the source.")] = None,
+        macros: Annotated[Optional[list[dict[str, Any]]], Field(
+            description="With write: [{\"index\": 0-15, \"name\": text, \"targets\": [{\"path\": [chain, device], \"parameter\": name as read lists it, \"min\": n, \"max\": n}]}].")] = None,
+        replace: Annotated[Optional[bool], Field(description="With write: true replaces a file of that name.")] = None,
+        variations: Annotated[Optional[list[dict[str, Any]]], Field(
+            description="With write: the rack's whole list of macro variations, [{\"name\": text, \"values\": [{\"macro\": 0-15, \"value\": 0-127}]}].")] = None,
+    ) -> str:
+        return await send("rack_preset", action=action, source=source, name=name, macros=macros, replace=replace, variations=variations)
 
     # ── clip properties ──────────────────────────────────────────────────────
     @tool

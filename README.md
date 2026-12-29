@@ -378,6 +378,7 @@ Once the config file has been set on Claude, and the remote script is running in
 - Check which third-party plugins a build needs are installed before starting (`find_plugins`)
 - Build a whole session from a spec file: tracks, buses, returns, devices and settings, sends, colours, locators and automation, written only where the set differs and then checked (`build_session`, `audit_session`, or `ableton-mcp-session` from a terminal; see [docs/session-spec.md](docs/session-spec.md))
 - Turn a table of states (levels and parameter values per section, with fade times) into automation
+- Map a rack's macros, which Live's API cannot do: save the rack as a preset, and `rack_preset` writes a copy with the macro mappings, names and ranges added, ready to load
 - Measure levels on Mac and PC alike, with no audio routing: play a stretch and read each track's peak in dBFS from Live's meters (`measure_levels`, `watch_meters`)
 - Set levels to a measured target: a spec gives each track a peak to reach, and `stage_levels` (or `ableton-mcp-session levels --set`) turns its gain device until the meter reads it
 - `get_changes`: what changed in the set since the last look, including edits made by hand in Live
