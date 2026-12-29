@@ -51,7 +51,7 @@ class FakeSet:
     def _track(self, name, kind):
         return {"id": self._id() if hasattr(self, "_next") else "id0", "name": name, "kind": kind, "color_index": 0,
                 "volume": 0.85, "panning": 0.0, "mute": False, "sends": [0.0] * len(getattr(self, "returns", [])),
-                "input": "Ext. In", "output": "Main", "monitoring": "auto", "devices": [], "automation": {}}
+                "input": "Ext. In", "output": "Main", "monitoring": "auto", "devices": [], "automation": {}, "clips": []}
 
     def _device(self, name, class_name, parameters, extra=None):
         extra = extra or {}
@@ -473,6 +473,40 @@ class FakeSet:
                     return a["value"] + (b["value"] - a["value"]) * (time - a["time"]) / (b["time"] - a["time"])
             return 0.5                 # as in Live: from the last point on, the value is what it was before
         return {"points": [{"time": t, "value": at(t), "display": to_display(at(t))} for t in params["times"]]}
+
+    # ── Arrangement clips ────────────────────────────────────────────────────
+    @staticmethod
+    def _clip_record(clip, index):
+        return {"name": clip["name"], "start_time": clip["start_time"], "end_time": clip["end_time"],
+                "length": clip["end_time"] - clip["start_time"], "is_midi_clip": clip["is_midi_clip"],
+                "is_audio_clip": not clip["is_midi_clip"], "target_id": clip["id"], "clip_index": index}
+
+    def _do_get_arrangement_clips(self, params):
+        track = self.tracks[params["track_index"]]
+        clips = sorted(track["clips"], key=lambda clip: clip["start_time"])
+        return {"track_index": params["track_index"], "track_name": track["name"], "target_id": track["id"],
+                "clip_count": len(clips), "clips": [self._clip_record(clip, index) for index, clip in enumerate(clips)]}
+
+    def _do_edit_arrangement_clip(self, params):
+        track = self._at(params, True)
+        assert params["action"] == "create" and track["kind"] == "midi"
+        start, end = float(params["start_time"]), float(params["start_time"]) + float(params["length"])
+        if any(clip["start_time"] < end and start < clip["end_time"] for clip in track["clips"]):
+            raise RuntimeError("Another clip is in the way")
+        notes = [{"pitch": note["pitch"], "start_time": float(note.get("start_time", 0.0)), "duration": float(note.get("duration", 0.25)),
+                  "velocity": note.get("velocity", 100)} for note in params.get("notes", [])]
+        track["clips"].append({"id": self._id(), "name": params.get("name", ""), "start_time": start, "end_time": end,
+                               "is_midi_clip": True, "notes": notes})
+        return self._clip_record(track["clips"][-1], len(track["clips"]) - 1)
+
+    def _do_get_notes(self, params):
+        assert params["location"] == "arrangement"
+        track = self.tracks[params["track_index"]]
+        clip = sorted(track["clips"], key=lambda clip: clip["start_time"])[params["clip_index"]]
+        if params.get("clip_id") not in (None, clip["id"]):
+            raise RuntimeError("Target identity changed; read the target again")
+        notes = [dict(note, note_id=number, mute=False, probability=1.0) for number, note in enumerate(clip["notes"])]
+        return {"location": "arrangement", "clip_index": params["clip_index"], "target_id": clip["id"], "notes": notes, "count": len(notes)}
 
     def _do_get_locators(self, params):
         return {"locators": [{"cue_index": i, "name": name, "time": time} for i, (time, name) in enumerate(self.locators)]}
