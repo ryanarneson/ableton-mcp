@@ -40,6 +40,7 @@ class FakeSet:
         self.sent, self.fail_on, self._next = [], {}, 0
         # Rack presets in the User Library: relative path -> {kind, macros, variations}.
         self.rack_files = {}
+        self.preset_files = {}         # device presets (.adv): relative path -> {kind, device, files: [{slot, file}]}
         self.macro_spans = {}          # macro name -> (low, high, unit): what its display reads at 0 and at 127
         self.browser_lag = 0           # how many times the browser is read before a new file is listed
 
@@ -93,7 +94,7 @@ class FakeSet:
 
     def writes(self):
         return [command for command, params in self.sent if command != "batch" and not command.startswith(("get_", "find_"))
-                and not (command == "rack_preset" and params.get("action") == "read")]
+                and not (command in ("rack_preset", "device_preset") and params.get("action") == "read")]
 
     # ── answering ────────────────────────────────────────────────────────────
     def _list(self, params):
@@ -405,12 +406,37 @@ class FakeSet:
         self.rack_files[path] = made
         return dict(copy.deepcopy(made), path=path, file_name=params["name"] + ".adg", browser_path="user_library/" + folder)
 
+    def _do_device_preset(self, params):
+        if params["source"] not in self.preset_files:
+            raise RuntimeError("%s does not exist in the User Library" % params["source"])
+        source = self.preset_files[params["source"]]
+        if params["action"] == "read":
+            return copy.deepcopy(source)
+        folder = params["source"].rsplit("/", 1)[0]
+        path = "%s/%s.adv" % (folder, params["name"])
+        if path in self.preset_files and not params.get("replace"):
+            raise RuntimeError("%s already exists; pass replace to write over it" % path)
+        slots = [entry["slot"] for entry in source["files"]]
+        for slot in params["files"]:
+            if slot not in slots:
+                raise RuntimeError("The preset has no slot named '%s'; it has: %s" % (slot, ", ".join(slots)))
+        made = copy.deepcopy(source)
+        for entry in made["files"]:
+            if entry["slot"] in params["files"]:
+                entry["file"] = "Samples/Imported/" + re.split(r"[\\/]", params["files"][entry["slot"]])[-1]
+        if path not in self.preset_files:
+            self._unlisted = self.browser_lag
+        self.preset_files[path] = made
+        return dict(copy.deepcopy(made), path=path, file_name=params["name"] + ".adv", browser_path="user_library/" + folder)
+
     def _do_get_browser_items_at_path(self, params):
         folder = params["path"][len("user_library/"):]
         if getattr(self, "_unlisted", 0) > 0:
             self._unlisted -= 1
             return {"items": []}
-        return {"items": [{"name": path.rsplit("/", 1)[1], "uri": "rack:" + path, "is_loadable": True}
+        presets = [{"name": path.rsplit("/", 1)[1], "uri": "preset:" + path, "is_loadable": True}
+                   for path in self.preset_files if path.rsplit("/", 1)[0] == folder]
+        return {"items": presets + [{"name": path.rsplit("/", 1)[1], "uri": "rack:" + path, "is_loadable": True}
                           for path in self.rack_files if path.rsplit("/", 1)[0] == folder]}
 
     def _do_edit_rack(self, params):
@@ -422,6 +448,14 @@ class FakeSet:
 
     def _do_load_browser_item(self, params):
         track = self._list(params)[params["track_index"]]
+        if params["item_uri"].startswith("preset:"):
+            path = params["item_uri"][7:]
+            made = self.preset_files[path]
+            device = self._device(path.rsplit("/", 1)[1][:-4], "MxDeviceInstrument" if made["kind"] == "instrument" else "MxDeviceAudioEffect",
+                                  [("Device On", 1.0, 0, 1, None), ("Dry/Wet", 0.5, 0, 1, None)])
+            device["files"] = dict((entry["slot"], entry["file"].rsplit("/", 1)[1]) for entry in made["files"] if entry["file"])
+            track["devices"].append(device)
+            return {"loaded": True, "new_devices": [device["name"]]}
         if params["item_uri"].startswith("rack:"):
             path = params["item_uri"][5:]
             made = self.rack_files[path]

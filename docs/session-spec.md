@@ -111,7 +111,7 @@ Live has no call that makes a group or moves a track. Two things it does do are 
 | `properties` | `{"setting": value}` for settings that are not parameters, as `get_device_properties` lists them. Text chooses an option by name |
 | `sidechain` | `{"from": track name, "channel": "Post FX", "on": true}` |
 
-A missing device is inserted at the end of the chain and named. A device that is present but in the wrong order is reported, not moved. Devices inside racks are not set one by one; a whole rack is built as described under Racks.
+A device can also be a whole rack built from one you saved (see Racks) or a Max for Live device loaded with its audio file (see Devices that play a file). A missing device is inserted at the end of the chain and named. A device that is present but in the wrong order is reported, not moved. Devices inside racks are not set one by one; a whole rack is built as described under Racks.
 
 Parameter names are Live's, not the labels on the device: Utility's gain is `Output`. A name the device does not have is reported together with the names it does have.
 
@@ -175,6 +175,34 @@ Notes:
 - A rack that is already on the track is not rebuilt. If it holds another number of variations than the spec, that is reported; delete the rack and build again.
 - The mappings and variation values of a rack already on the track are not compared with the spec.
 - A rack holding large plugins can take most of a minute to load.
+
+## Devices that play a file
+
+Convolution Reverb Pro (its impulse response) and Granulator III (its sample) are Max for Live devices, and Live's scripting interface cannot hand them a file. A preset can: the device's preset file names the file in a slot. So the device is saved once by hand, and the builder writes a copy of that preset with the spec's file in the slot and loads it.
+
+Once per device, in Live:
+
+1. Put the device on any track and drop any audio file of yours onto its display, so the device shows the file's name.
+2. Press the disk icon in the device's title bar and name the preset, for example `ConvPro_Source`. Live writes it to `Presets/Audio Effects/Max Audio Effect/` (an instrument: `Presets/Instruments/Max Instrument/`) in the User Library. Every other setting of the device is saved with it and carried into each copy.
+
+```json
+{"preset": "Presets/Audio Effects/Max Audio Effect/ConvPro_Source.adv", "name": "IR T1",
+ "files": {"Drop A": "G:\\Music\\IR\\IR_T1_Perihelion.wav"},
+ "parameters": {"Dry/Wet": "30 %"}}
+```
+
+| Field | Value |
+|---|---|
+| `preset` | the saved preset, as `Presets/.../name.adv` in the User Library. It is never changed |
+| `name` | the name of the new preset and of the device on the track, by which it is found on the next build |
+| `files` | `{slot: file}`. Convolution Reverb Pro has `Drop A` and `Drop B` (its A and B responses), Granulator III has `SampleDrop`; the `device_preset` tool with action `read` lists a preset's slots. A file is a full path on the Live machine, or a path inside the User Library (`Samples/...`) |
+| `parameters` | as for any device, set after loading |
+
+- A file from outside the User Library is copied into its `Samples/Imported` folder, which is what Live itself does when it saves such a preset. The same file is copied once; a different file of the same name is refused, so name files apart.
+- The reference is written the way Live 12.4.1 writes it (the path inside the User Library, the file's size, and a checksum of its first 16 KiB). The format is not published; it was read from presets Live saved.
+- A preset that does not exist, or a slot it does not have, refuses the build before anything is written.
+- A device that is already on the track is not rebuilt, and which file it holds is not compared with the spec: delete the device and build again to change its file.
+- A silent file is refused by the tool. Do not hand-edit these presets: a hand-made one with a guessed reference and a silent response took Live down in a trial.
 
 ## Clips
 

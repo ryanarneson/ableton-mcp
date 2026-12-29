@@ -116,6 +116,17 @@ DESCRIPTIONS = {
         "names in Live's API. set_chain_selector sets the chain selector to value (0..127). Macro knobs are "
         "ordinary parameters: set them with set_device_parameter_value. Mapping a macro to a parameter is not "
         "possible through Live's API. The result lists chains, macros and variation counts."),
+    "device_preset": (
+        "Give a Max for Live device the audio file it plays (an impulse response for Convolution Reverb Pro, a grain "
+        "source for Granulator III), which Live's scripting interface cannot do, by way of a preset file. The device "
+        "must first be saved as a preset in Live with any file of yours in the slot (the disk icon on the device), "
+        "which puts a .adv file in the User Library; source is that file as Presets/.../name.adv. action read gives "
+        "the device and its slots (Drop A and Drop B for Convolution Reverb Pro, SampleDrop for Granulator III) with "
+        "the file each holds. action write makes a copy named name beside the source with files: {slot: path}; a path "
+        "is inside the User Library (Samples/...) or a full path on the Live machine, and a file from elsewhere is "
+        "copied into the User Library's Samples/Imported, as Live does when it saves such a preset. The source is "
+        "never changed. Load the result from the returned browser_path with load_browser_item, or name it in a "
+        "session spec. A silent file is refused."),
     "rack_preset": (
         "Give a rack macro mappings, which Live's scripting interface cannot do, by way of a preset file. The "
         "rack must first be saved as a preset in Live (the disk icon on the rack), which puts a .adg file in "
@@ -1174,6 +1185,29 @@ def register_tools(mcp, get_connection):
             return json.dumps(await asyncio.to_thread(session_builder.exports, parsed, folder), allow_nan=False)
         except (session_builder.SpecError, session_builder.Refused) as error:
             raise ToolError(str(error)) from None
+
+    @tool
+    async def device_preset(
+        action: Annotated[Literal["read", "write"], Field(description="read lists the device's file slots; write makes a copy with other files in them.")],
+        source: Annotated[str, Field(description="The saved device preset in Live's User Library, as Presets/.../name.adv.")],
+        name: Annotated[Optional[str], Field(description="With write: the new preset's file name, without .adv. It is written beside the source.")] = None,
+        files: Annotated[Optional[dict[str, str]], Field(
+            description="With write: {slot: file}. A file is a path inside the User Library (Samples/...) or a full path on the Live machine.")] = None,
+        replace: Annotated[Optional[bool], Field(description="With write: true replaces a preset of that name.")] = None,
+    ) -> str:
+        for path in (files or {}).values() if isinstance(files, dict) else ():
+            local = server_path(path) if isinstance(path, str) else ""
+            if os.path.isabs(local) and os.path.isfile(local):
+                try:
+                    import numpy
+                    import soundfile
+                    with soundfile.SoundFile(local) as handle:
+                        silent = all(not numpy.any(block) for block in handle.blocks(blocksize=65536))
+                except Exception:
+                    silent = False                       # not readable here: the script on the Live machine decides
+                if silent:
+                    raise ToolError(f"{path} is silent, which no device can use as its sound. Nothing was written.")
+        return await send("device_preset", action=action, source=source, name=name, files=files, replace=replace)
 
     @tool
     async def rack_preset(

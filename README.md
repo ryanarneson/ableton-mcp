@@ -387,6 +387,7 @@ Once the config file has been set on Claude, and the remote script is running in
 - Write patches for the Vital synthesiser from a description in Hz, seconds, dB and cents: as a preset file, or straight into a saved rack so the patch loads with it (`vital_patch`, `rack_preset`, `ableton-mcp-vital`; see [docs/vital-patches.md](docs/vital-patches.md))
 - Hold a folder of files to a naming convention, and keep a licence log of third-party recordings that says what stands in the way of a release (`check_file_names`, `licence_log`)
 - Save and export by keys (Windows): `save_set`, `export_audio` and `export_session` (or `ableton-mcp-session export`) drive Live's own save key and export dialog; a spec's export can name its stretch of the Arrangement
+- Give Convolution Reverb Pro its impulse response and Granulator III its sample, which Live's API cannot do: save the device as a preset once, and `device_preset` (or a device in a session spec) writes a copy that holds your file, ready to load
 - Groups in a session spec: a group is made as a copy of a seed group kept in the template, and its tracks are created inside it
 - Set the master to a loudness target: a spec gives the master a LUFS figure or range, and `stage_loudness` (or `ableton-mcp-session loudness --set`) records a stretch inside Live, measures it, turns the master's gain device and records again to confirm
 - Set levels to a measured target: a spec gives each track a peak to reach, and `stage_levels` (or `ableton-mcp-session levels --set`) turns its gain device until the meter reads it

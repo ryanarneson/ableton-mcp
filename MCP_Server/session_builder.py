@@ -304,14 +304,41 @@ def _check_rack(check, device, where):
             check.level(value, "%s.parameters.%s" % (where, key))
 
 
+def _check_preset(check, device, where):
+    """A Max for Live device loaded from a preset the user saved, with audio files in its slots: {preset, name, files, parameters}."""
+    if not check.keys(device, where, ("preset", "name", "files", "parameters"), ("preset", "name", "files")):
+        return
+    source = device.get("preset")
+    if check.text(source, where + ".preset") and not (re.fullmatch(r"Presets/.+\.adv", source) and ".." not in source.split("/")
+                                                      and ":" not in source and "\\" not in source):
+        check.bad(where + ".preset", "must be a device preset saved in Live's User Library, as Presets/.../name.adv")
+    name = device.get("name")
+    if check.text(name, where + ".name") and (not _FILE_NAME.fullmatch(name) or name.strip(" .") != name):
+        check.bad(where + ".name", "is also the new preset's file name: 1 to 120 characters, none of \\ / : * ? \" < > |")
+    files = device.get("files")
+    if not isinstance(files, dict) or not files:
+        check.bad(where + ".files", "must give at least one slot its file: {\"Drop A\": \"C:\\\\...\\\\IR.wav\"}")
+    else:
+        for slot, path in files.items():
+            if not isinstance(path, str) or not path.strip():
+                check.bad("%s.files.%s" % (where, slot), "must be a path: inside the User Library (Samples/...) or a full path on the Live machine")
+    if not isinstance(device.get("parameters", {}), dict):
+        check.bad(where + ".parameters", "must be an object of name: value")
+    else:
+        for key, value in device.get("parameters", {}).items():
+            check.level(value, "%s.parameters.%s" % (where, key))
+
+
 def _check_device(check, device, where):
     if isinstance(device, dict) and "rack" in device and "device" not in device and "plugin" not in device:
         return _check_rack(check, device, where)
+    if isinstance(device, dict) and "preset" in device and "device" not in device and "plugin" not in device:
+        return _check_preset(check, device, where)
     if not check.keys(device, where, ("device", "plugin", "name", "parameters", "properties", "sidechain")):
         return
     if ("device" in device) == ("plugin" in device):
         check.bad(where, "needs exactly one of device (one of Live's own, by name), plugin (a third-party plugin, by name) "
-                  "or rack (a rack saved in the User Library)")
+                  "or rack (a rack saved in the User Library), or preset (a saved device preset given its audio files)")
     for key in ("device", "plugin", "name"):
         if key in device:
             check.text(device[key], "%s.%s" % (where, key))
@@ -1294,6 +1321,9 @@ def differences(spec, state):
                 if "rack" in device:
                     yield _Diff("devices", label, "exists", True, False, ("load_rack", dict(target, rack=device)),
                                 "built from the saved rack and loaded")
+                elif "preset" in device:
+                    yield _Diff("devices", label, "exists", True, False, ("load_preset", dict(target, preset=device)),
+                                "written from the saved preset and loaded")
                 elif "plugin" in device:
                     yield _Diff("devices", label, "exists", True, False, ("load_plugin", dict(target, plugin=kind, name=name)), "loaded")
                 else:
@@ -1516,6 +1546,23 @@ def _load_again(live, address, uri, device, variations):
                            % (held[0] if held else "no", variations))
 
 
+def _load_preset(live, fix, sleep):
+    """Write a copy of the saved device preset with its files in their slots, wait for the browser to list it, load it."""
+    device, address = fix["preset"], {"track_index": fix["track_index"], "track_type": fix["track_type"]}
+    written = live.send("device_preset", {"action": "write", "source": device["preset"], "name": device["name"],
+                                          "files": dict(device["files"]), "replace": True})
+    uri = None
+    for _ in range(20):
+        listed = live.send("get_browser_items_at_path", {"path": written["browser_path"]}).get("items", [])
+        uri = next((item["uri"] for item in listed if item.get("name") == written["file_name"]), None)
+        if uri is not None:
+            break
+        sleep(1.5)
+    if uri is None:
+        raise RuntimeError("Live's browser did not list %s within 30 seconds of it being written" % written["path"])
+    _load_one(live, address, uri)
+
+
 def _load_rack(live, fix, sleep, notes):
     """Write the rack's preset with its macros, load it, and give it its
     variations. A variation stated as Live shows it (\"-6 dB\") is turned into
@@ -1614,13 +1661,15 @@ def _apply(live, diffs, applied, uris, size, sleep=None, notes=None):
         finally:
             del waiting[:]
     for diff in diffs:
-        if isinstance(diff.fix, list) or diff.fix[0] not in ("load_plugin", "load_rack"):
+        if isinstance(diff.fix, list) or diff.fix[0] not in ("load_plugin", "load_rack", "load_preset"):
             waiting.append(diff)
             continue
         flush()
         try:
             if diff.fix[0] == "load_rack":
                 _load_rack(live, diff.fix[1], sleep or time.sleep, notes if notes is not None else [])
+            elif diff.fix[0] == "load_preset":
+                _load_preset(live, diff.fix[1], sleep or time.sleep)
             else:
                 _load_plugin(live, diff.fix[1], uris)
         except Exception as error:
@@ -1638,7 +1687,20 @@ def _missing_racks(spec, state, live):
     sources = [path for rack in racks for path in [rack["rack"]] + [chain["preset"] for chain in rack.get("chains", []) if "preset" in chain]]
     sources = list(dict.fromkeys(sources))
     answers = live.read([("rack_preset", {"action": "read", "source": source}) for source in sources]) if sources else []
-    return ["saved rack '%s' cannot be used: %s" % (source, answer["error"]) for source, answer in zip(sources, answers) if "error" in answer]
+    problems = ["saved rack '%s' cannot be used: %s" % (source, answer["error"]) for source, answer in zip(sources, answers) if "error" in answer]
+    presets = [diff.fix[1]["preset"] for diff in differences(spec, state) if isinstance(diff.fix, tuple) and diff.fix[0] == "load_preset"]
+    for section, track, _ in _wanted_tracks(spec):
+        if state["detail"].get((section, track["name"])) is None:
+            presets += [device for device in track.get("devices", []) if "preset" in device]
+    answers = live.read([("device_preset", {"action": "read", "source": device["preset"]}) for device in presets]) if presets else []
+    for device, answer in zip(presets, answers):
+        if "error" in answer:
+            problems.append("saved preset '%s' cannot be used: %s" % (device["preset"], answer["error"]))
+            continue
+        slots = [entry["slot"] for entry in answer.get("files", [])]
+        problems += ["saved preset '%s' has no slot named '%s'; it has: %s" % (device["preset"], slot, ", ".join(slots) or "none")
+                     for slot in device["files"] if slot not in slots]
+    return problems
 
 
 def build(spec, send, sleep=None):

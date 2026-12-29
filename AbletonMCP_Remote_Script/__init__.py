@@ -49,7 +49,7 @@ EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.18.0"
+SCRIPT_VERSION = "1.19.0"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -156,6 +156,7 @@ INTEGRATION_COMMANDS = {
     "edit_device": ("_cmd_edit_device", True),
     "edit_rack": ("_cmd_edit_rack", True),
     "rack_preset": ("_cmd_rack_preset", False),
+    "device_preset": ("_cmd_device_preset", False),
     "get_device_properties": ("_cmd_get_device_properties", False),
     "set_device_property": ("_cmd_set_device_property", True),
     "get_device_routing": ("_cmd_get_device_routing", False),
@@ -369,7 +370,7 @@ SAFETY_COMMANDS = {
     "playback": set(("start_playback", "stop_playback", "fire_clip", "stop_clip", "fire_scene", "stop_all_clips", "jump_to_cue")),
     "mixer": set(("set_track_mixer", "set_rack_chain")),
     "routing": set(("set_track_routing", "set_track_monitoring", "set_device_routing")),
-    "structure": set(("create_midi_track", "create_audio_track", "create_clip", "create_audio_clip", "duplicate_track", "create_return_track", "create_scene", "duplicate_scene", "move_device", "load_browser_item", "load_instrument_or_effect", "map_rack_magnitude", "duplicate_session_clip_to_arrangement", "capture_midi", "insert_device", "insert_rack_chain", "copy_drum_pad", "rack_preset", "record_arrangement")),
+    "structure": set(("create_midi_track", "create_audio_track", "create_clip", "create_audio_clip", "duplicate_track", "create_return_track", "create_scene", "device_preset", "duplicate_scene", "move_device", "load_browser_item", "load_instrument_or_effect", "map_rack_magnitude", "duplicate_session_clip_to_arrangement", "capture_midi", "insert_device", "insert_rack_chain", "copy_drum_pad", "rack_preset", "record_arrangement")),
     "undo": set(("undo", "redo")),
 }
 
@@ -712,6 +713,75 @@ def _preset_parameter_record(name, node):
 
 def _preset_device_name(node):
     return node.value("UserName", "") or node.value("Name", "")
+
+
+# ── Files in a Max for Live device's preset ─────────────────────────────────
+
+DEVICE_PRESET_KINDS = {"MxDeviceAudioEffect": "audio_effect", "MxDeviceInstrument": "instrument", "MxDeviceMidiEffect": "midi_effect"}
+DEVICE_FILE_TYPES = (".wav", ".aif", ".aiff", ".flac")
+_FILE_DROP = re.compile(r'([ \t]*)<MxD(Full|Empty)FileDrop Id="(\d+)">(\r?\n)\s*<Name Value="([^"]*)" />.*?</MxD\2FileDrop>', re.S)
+
+
+def file_reference_crc(data):
+    """Live's OriginalCrc of a file: CRC-16, polynomial 0x8005, from zero, unreflected, over its first 16 KiB.
+    (Found by matching two presets Live 12.4.1 saved.)"""
+    crc = 0
+    for byte in bytearray(data[:16384]):
+        crc ^= byte << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x8005) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+    return crc
+
+
+def _xml_text(value):
+    return value.replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _xml_value(value):
+    return value.replace("&quot;", '"').replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+
+
+def describe_device_preset(text):
+    """What a Max for Live device's preset is and which file each of its slots holds."""
+    root = re.search(r"<Ableton[^>]*>\s*<(\w+)>", text)
+    if not root or root.group(1) not in DEVICE_PRESET_KINDS:
+        raise ValueError("That preset is not a Max for Live device's (%s)" % (root.group(1) if root else "no device in it"))
+    device = re.search(r'<RelativePath Value="[^"]*?([^"/]+)\.amxd" />', text)
+    files = []
+    for drop in _FILE_DROP.finditer(text):
+        name = _xml_value(drop.group(5))
+        if name.startswith("Persistence"):               # the device's own bookkeeping, not a place for a file
+            continue
+        held = re.search(r'<RelativePath Value="([^"]*)" />', drop.group(0)) if drop.group(2) == "Full" else None
+        files.append({"slot": name, "file": _xml_value(held.group(1)) if held else None})
+    return {"kind": DEVICE_PRESET_KINDS[root.group(1)], "device": _xml_value(device.group(1)) if device else None, "files": files}
+
+
+def set_preset_files(text, files):
+    """The preset with these slots holding these files: {slot: {relative, path, size, crc}}, written as Live writes
+    a file of the User Library. Returns (text, description). Everything else is kept as it is."""
+    described = describe_device_preset(text)
+    slots = [entry["slot"] for entry in described["files"]]
+    for slot in files:
+        if slot not in slots:
+            raise ValueError("The preset has no slot named '%s'; it has: %s" % (slot, ", ".join(slots) or "none"))
+    def filled(drop):
+        name = _xml_value(drop.group(5))
+        if name not in files:
+            return drop.group(0)
+        pad, end, new = drop.group(1), drop.group(4), files[name]
+        inner = [("", '<MxDFullFileDrop Id="%s">' % drop.group(3)), ("\t", '<Name Value="%s" />' % drop.group(5)),
+                 ("\t", "<FileRef>"), ("\t\t", "<FileRef>"),
+                 ("\t\t\t", '<RelativePathType Value="6" />'), ("\t\t\t", '<RelativePath Value="%s" />' % _xml_text(new["relative"])),
+                 ("\t\t\t", '<Path Value="%s" />' % _xml_text(new["path"])), ("\t\t\t", '<Type Value="1" />'),
+                 ("\t\t\t", '<LivePackName Value="" />'), ("\t\t\t", '<LivePackId Value="" />'),
+                 ("\t\t\t", '<OriginalFileSize Value="%d" />' % new["size"]), ("\t\t\t", '<OriginalCrc Value="%d" />' % new["crc"]),
+                 ("\t\t\t", '<SourceHint Value="" />'), ("\t\t", "</FileRef>"), ("\t\t", '<LastModDate Value="0" />'),
+                 ("\t\t", "<SourceContext />"), ("\t\t", '<SampleUsageHint Value="0" />'), ("\t", "</FileRef>"),
+                 ("", "</MxDFullFileDrop>")]
+        return end.join(pad + more + line for more, line in inner)
+    changed = _FILE_DROP.sub(filled, text)
+    return changed, describe_device_preset(changed)
 
 
 def describe_rack_preset(text):
@@ -5631,13 +5701,13 @@ class AbletonMCP(ControlSurface):
                              "Remote Scripts folder")
         return folder
 
-    def _preset_file(self, relative, must_exist):
-        if not isinstance(relative, str) or not relative.lower().endswith(".adg"):
-            raise ValueError("A rack preset is a .adg file")
+    def _preset_file(self, relative, must_exist, kind=".adg"):
+        if not isinstance(relative, str) or not relative.lower().endswith(kind):
+            raise ValueError("A rack preset is a .adg file" if kind == ".adg" else "A device preset is a .adv file")
         parts = relative.replace("\\", "/").split("/")
         if (os.path.isabs(relative) or ":" in relative or parts[0] != "Presets"
                 or any(part in ("", ".", "..") for part in parts)):
-            raise ValueError("The preset must be inside the User Library's Presets folder, given as Presets/.../name.adg")
+            raise ValueError("The preset must be inside the User Library's Presets folder, given as Presets/.../name" + kind)
         library = os.path.realpath(self._user_library())
         path = os.path.realpath(os.path.join(library, *parts))
         if not path.startswith(os.path.join(library, "Presets") + os.sep):
@@ -5645,6 +5715,113 @@ class AbletonMCP(ControlSurface):
         if must_exist and not os.path.isfile(path):
             raise ValueError("No such preset in the User Library: " + relative)
         return path, parts
+
+    def _library_audio_file(self, given):
+        """A file for a device's slot as {relative, path, size, crc, copy_from}. One inside the User Library is used
+        where it is; one given by a full path elsewhere is to be copied into Samples/Imported, as Live does on saving."""
+        if not isinstance(given, str) or not given.strip():
+            raise ValueError("Each file is a path: inside the User Library (Samples/...), or a full path on the Live machine")
+        if not given.lower().endswith(DEVICE_FILE_TYPES):
+            raise ValueError("%s is not an audio file a device takes (%s)" % (given, ", ".join(DEVICE_FILE_TYPES)))
+        library = os.path.realpath(self._user_library())
+        copy_from = None
+        if os.path.isabs(given) or re.match(r"^[A-Za-z]:[\\/]", given):
+            source = os.path.realpath(given)
+            if source.startswith(library + os.sep):
+                path = source
+            else:
+                copy_from, path = source, os.path.join(library, "Samples", "Imported", os.path.basename(source))
+        else:
+            parts = given.replace("\\", "/").split("/")
+            path = os.path.realpath(os.path.join(library, *parts))
+            if any(part in ("", ".", "..") for part in parts) or not path.startswith(library + os.sep):
+                raise ValueError("%s is not inside the User Library" % given)
+        if not os.path.isfile(copy_from or path):
+            raise ValueError("No such file: " + given)
+        handle = open(copy_from or path, "rb")
+        try:
+            head = handle.read(16384)
+        finally:
+            handle.close()
+        size = os.path.getsize(copy_from or path)
+        if size == 0:
+            raise ValueError("%s is empty" % given)
+        if size > RACK_PRESET_MAX_BYTES * 16:
+            raise ValueError("%s is too large for a device's slot here" % given)
+        crc = file_reference_crc(head)
+        if copy_from is not None and os.path.exists(path):
+            there = open(path, "rb")
+            try:
+                same = os.path.getsize(path) == size and file_reference_crc(there.read(16384)) == crc
+            finally:
+                there.close()
+            if not same:
+                raise ValueError("The User Library already holds another file named %s in Samples/Imported; rename yours"
+                                 % os.path.basename(path))
+            copy_from = None
+        return {"relative": os.path.relpath(path, library).replace(os.sep, "/"), "path": path.replace(os.sep, "/"),
+                "size": size, "crc": crc, "copy_from": copy_from}
+
+    def _cmd_device_preset(self, params):
+        """Read a Max for Live device's preset in the User Library, or write a copy with other files in its slots."""
+        import gzip
+        import shutil
+        action = params.get("action")
+        if action not in ("read", "write"):
+            raise ValueError("action must be read or write")
+        if set(params) - ({"action", "source"} | ({"name", "files", "replace"} if action == "write" else set())):
+            raise ValueError("Unknown device preset field")
+        source, parts = self._preset_file(params.get("source"), True, ".adv")
+        if os.path.getsize(source) > RACK_PRESET_MAX_BYTES:
+            raise ValueError("That preset is too large to read here")
+        try:
+            handle = gzip.open(source, "rb")
+            try:
+                text = handle.read(RACK_PRESET_MAX_BYTES * 16).decode("utf-8")
+            finally:
+                handle.close()
+        except (IOError, OSError, EOFError, UnicodeDecodeError) as error:
+            raise ValueError("%s cannot be read as a preset: %s" % (params.get("source"), error))
+        if action == "read":
+            return describe_device_preset(text)
+        name, files = params.get("name"), params.get("files")
+        if (not isinstance(name, str) or not name.strip() or len(name) > 120 or name.strip(" .") != name
+                or re.search(r'[\\/:*?"<>|\x00-\x1f]', name)):
+            raise ValueError("name must be a plain file name of 1 to 120 characters, without the .adv")
+        if not isinstance(params.get("replace", False), bool):
+            raise ValueError("replace must be true or false")
+        if not isinstance(files, dict) or not files:
+            raise ValueError("files must name at least one slot: {slot: file}")
+        relative = "/".join(parts[:-1] + [name + ".adv"])
+        target, _ = self._preset_file(relative, False, ".adv")
+        if os.path.normcase(target) == os.path.normcase(source):
+            raise ValueError("The new preset would be written over its own source; give it another name")
+        slots = [entry["slot"] for entry in describe_device_preset(text)["files"]]
+        for slot in files:
+            if slot not in slots:
+                raise ValueError("The preset has no slot named '%s'; it has: %s" % (slot, ", ".join(slots) or "none"))
+        found = dict((slot, self._library_audio_file(given)) for slot, given in files.items())
+        changed, described = set_preset_files(text, found)
+        if os.path.exists(target) and not params.get("replace", False):
+            raise ValueError("%s already exists; pass replace to write over it" % relative)
+        self._check_safety("device_preset", category="structure")
+        for entry in found.values():
+            if entry["copy_from"]:
+                folder = os.path.dirname(entry["path"])
+                if not os.path.isdir(folder):
+                    os.makedirs(folder)
+                shutil.copyfile(entry["copy_from"], entry["path"] + ".part")
+                os.rename(entry["path"] + ".part", entry["path"])
+        partial = target + ".part"
+        handle = gzip.open(partial, "wb")
+        try:
+            handle.write(changed.encode("utf-8"))
+        finally:
+            handle.close()
+        if os.path.exists(target):
+            os.remove(target)
+        os.rename(partial, target)
+        return dict(described, path=relative, file_name=name + ".adv", browser_path="user_library/" + "/".join(parts[:-1]))
 
     def _cmd_rack_preset(self, params):
         """Read a rack preset in the User Library, or write a copy with macro mappings."""
