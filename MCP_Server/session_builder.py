@@ -26,6 +26,8 @@ AUTOMATION_BATCH = 8
 AUTOMATION_SAMPLES = 8
 PHASES = ("song", "structure", "devices", "settings", "clips", "locators", "automation")
 CURVES = ("linear", "hold", "sqrt", "squared", "log")
+LFO_SHAPES = ("sine", "triangle")
+LFO_POINTS_PER_CYCLE, LFO_FEWEST_PER_CYCLE, LFO_MAX_POINTS = 16, 8, 512     # 512 is what one automation write takes
 MONITORING = ("in", "auto", "off")
 KINDS = ("midi", "audio")
 
@@ -440,9 +442,77 @@ def _check_parameter(check, parameter, where):
     check.bad(where, "must be \"volume\", \"panning\", {\"send\": return name} or {\"device\": name, \"parameter\": name}")
 
 
-def _check_lane(check, lane, where, tempo, not_regular):
-    if not check.keys(lane, where, ("track", "parameter", "points"), ("track", "parameter", "points")):
+def _lfo_cycles(lfo, tempo):
+    seconds = (beats(lfo["to"], tempo) - beats(lfo["from"], tempo)) * 60.0 / tempo
+    return seconds * (lfo["rate_hz"] + lfo.get("to_rate_hz", lfo["rate_hz"])) / 2.0
+
+
+def lfo_points(lfo, tempo):
+    """Automation points for a slow LFO: {from, to, rate_hz, low, high} and
+    optionally shape, phase, to_rate_hz and depth_lfo. The wave starts at the
+    middle going up; phase (in cycles) moves that. Points are evenly spaced
+    and joined by straight lines."""
+    start, end = beats(lfo["from"], tempo), beats(lfo["to"], tempo)
+    seconds = (end - start) * 60.0 / tempo
+    rate, last_rate = float(lfo["rate_hz"]), float(lfo.get("to_rate_hz", lfo["rate_hz"]))
+    steps = max(2, min(LFO_MAX_POINTS - 1, int(math.ceil(_lfo_cycles(lfo, tempo) * LFO_POINTS_PER_CYCLE - 1e-9))))
+    middle, swing = (lfo["high"] + lfo["low"]) / 2.0, (lfo["high"] - lfo["low"]) / 2.0
+    depth = lfo.get("depth_lfo")
+    points = []
+    for step in range(steps + 1):
+        at = seconds * step / steps
+        cycle = (lfo.get("phase", 0.0) + rate * at + (last_rate - rate) * at * at / (2.0 * seconds)) % 1.0
+        if lfo.get("shape", "sine") == "sine":
+            wave = math.sin(2.0 * math.pi * cycle)
+        else:
+            wave = 4.0 * cycle if cycle < 0.25 else 2.0 - 4.0 * cycle if cycle < 0.75 else 4.0 * cycle - 4.0
+        if depth:
+            wave *= 1.0 - depth["amount"] * (1.0 - math.sin(2.0 * math.pi * depth["rate_hz"] * at)) / 2.0
+        points.append({"time": start + (end - start) * step / steps, "value": middle + swing * wave, "curve": "linear"})
+    return points
+
+
+def _check_lfo(check, lfo, where, tempo):
+    if not check.keys(lfo, where, ("from", "to", "rate_hz", "to_rate_hz", "low", "high", "shape", "phase", "depth_lfo"),
+                      ("from", "to", "rate_hz", "low", "high")):
         return
+    start = check.time(lfo["from"], where + ".from", tempo) if "from" in lfo else None
+    end = check.time(lfo["to"], where + ".to", tempo) if "to" in lfo else None
+    good = None not in (start, end)
+    if good and end <= start:
+        check.bad(where + ".to", "must be later than from")
+        good = False
+    for key in ("rate_hz", "to_rate_hz"):
+        if key in lfo and not check.number(lfo[key], "%s.%s" % (where, key), 0.0001, 20):
+            good = False
+    for key in ("low", "high"):
+        if key in lfo and not check.number(lfo[key], "%s.%s" % (where, key)):
+            good = False
+    if all(isinstance(lfo.get(key), (int, float)) and not isinstance(lfo.get(key), bool) for key in ("low", "high")) and lfo["high"] <= lfo["low"]:
+        check.bad(where + ".high", "must be above low")
+    if lfo.get("shape", "sine") not in LFO_SHAPES:
+        check.bad(where + ".shape", "must be sine or triangle")
+    if "phase" in lfo:
+        check.number(lfo["phase"], where + ".phase", 0, 1)
+    if "depth_lfo" in lfo and check.keys(lfo["depth_lfo"], where + ".depth_lfo", ("rate_hz", "amount"), ("rate_hz", "amount")):
+        if "rate_hz" in lfo["depth_lfo"]:
+            check.number(lfo["depth_lfo"]["rate_hz"], where + ".depth_lfo.rate_hz", 0.0001, 20)
+        if "amount" in lfo["depth_lfo"]:
+            check.number(lfo["depth_lfo"]["amount"], where + ".depth_lfo.amount", 0, 1)
+    if good and "rate_hz" in lfo:
+        cycles = _lfo_cycles(lfo, tempo)
+        if cycles * LFO_FEWEST_PER_CYCLE > LFO_MAX_POINTS - 1:
+            check.bad(where, "is too fast to write as automation: %.0f cycles, and at most %d fit. Shorten the stretch, "
+                      "or use the instrument's own LFO for a rate like this" % (cycles, (LFO_MAX_POINTS - 1) // LFO_FEWEST_PER_CYCLE))
+
+
+def _check_lane(check, lane, where, tempo, not_regular):
+    if not check.keys(lane, where, ("track", "parameter", "points", "lfo"), ("track", "parameter")):
+        return
+    if ("points" in lane) == ("lfo" in lane):
+        check.bad(where, "needs exactly one of points and lfo")
+    if "lfo" in lane:
+        _check_lfo(check, lane["lfo"], where + ".lfo", tempo)
     if "track" in lane and check.text(lane["track"], where + ".track") and lane["track"] in not_regular:
         check.bad(where + ".track", "is a return track; Live can only automate regular tracks through this route")
     if "parameter" in lane:
@@ -612,8 +682,9 @@ def lanes_from_state_table(table, tempo):
 
 def _all_lanes(spec, tempo):
     lanes = [{"track": lane["track"], "parameter": lane["parameter"],
-              "points": [{"time": beats(point["time"], tempo), "value": point["value"], "curve": point.get("curve", "linear")}
-                         for point in lane["points"]]} for lane in spec["automation"]]
+              "points": lfo_points(lane["lfo"], tempo) if "lfo" in lane else
+              [{"time": beats(point["time"], tempo), "value": point["value"], "curve": point.get("curve", "linear")}
+               for point in lane["points"]]} for lane in spec["automation"]]
     if spec["state_table"]:
         lanes += lanes_from_state_table(spec["state_table"], tempo)
     return lanes
