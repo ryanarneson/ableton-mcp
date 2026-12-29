@@ -37,7 +37,7 @@ def measure(send, seconds, start=None, tracks=None, sleep=None):
             send("set_current_song_time", {"time": from_beat})
         send("watch_meters", {"action": "start", "tracks": tracks} if tracks is not None else {"action": "start"})
         watching = True
-        send("start_playback", {})
+        send("start_playback", {"from_playhead": True})      # a plain start plays from Live's start marker
         try:
             sleep(seconds)
         finally:

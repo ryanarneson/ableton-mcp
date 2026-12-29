@@ -668,3 +668,52 @@ def test_session_metadata_unsupported_property_fallback(script_module):
     inst = make_instance(script_module)
     inst._song = UnsupportedSong(**vars(meter_song(meter_track())))
     assert inst._get_session_info()["root_note"] is None
+
+
+def test_playback_from_the_playhead_moves_lives_start_marker_and_puts_it_back(script_module):
+    """Live plays from its start marker, and a playhead move while stopped does not shift that marker."""
+    inst = make_instance(script_module)
+    started_at = []
+    song = types.SimpleNamespace(is_playing=False, start_time=0.0, current_song_time=750.0)
+    song.start_playing = lambda: started_at.append(song.start_time)
+    inst._song = song
+    operation = inst._start_playback(True)
+    assert started_at == [750.0] and operation.step() is script_module._WAIT_FOR_TICK and song.start_time == 750.0
+    song.is_playing = True
+    assert operation.step() == {"is_playing": True, "start_marker": 0.0} and song.start_time == 0.0
+
+
+def test_a_plain_start_leaves_the_start_marker_alone(script_module):
+    inst = make_instance(script_module)
+    started_at = []
+    song = types.SimpleNamespace(is_playing=True, start_time=4.0, current_song_time=750.0)
+    song.start_playing = lambda: started_at.append(song.start_time)
+    inst._song = song
+    assert inst._start_playback().step() == {"is_playing": True} and started_at == [4.0] and song.start_time == 4.0
+
+
+def test_without_a_start_marker_playback_continues_from_the_playhead(script_module):
+    inst = make_instance(script_module)
+    calls = []
+    inst._song = types.SimpleNamespace(is_playing=True, current_song_time=750.0, continue_playing=lambda: calls.append("continue"))
+    assert inst._start_playback(True).step() == {"is_playing": True} and calls == ["continue"]
+
+
+def test_the_start_point_reaches_the_playback_command(script_module):
+    inst = make_instance(script_module)
+    seen = []
+    inst._start_playback = lambda *args: seen.append(args) or {"is_playing": True}
+    for params in ({}, {"from_playhead": True}):
+        worker, replies = start_request(inst, {"type": "start_playback", "params": params})
+        inst.update_display()
+        finish_request(worker, replies)
+    assert seen == [(), (True,)]
+
+
+def test_the_start_marker_goes_back_when_playback_never_starts(script_module):
+    inst = make_instance(script_module)
+    song = types.SimpleNamespace(is_playing=False, start_time=0.0, current_song_time=750.0, start_playing=lambda: None)
+    inst._song = song
+    operation = inst._start_playback(True)
+    operation.cleanup(True)
+    assert song.start_time == 0.0
