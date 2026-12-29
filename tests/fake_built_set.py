@@ -142,9 +142,25 @@ class FakeSet:
     def _device_record(self, device, index, track=None):
         return {"name": device["name"], "class_name": device["class_name"], "target_id": device["id"], "device_path": [index],
                 "parameters": [dict({"parameter_index": i, "name": p["name"], "value": p["value"], "min": p["min"], "max": p["max"],
-                                     "display": self._display(p), "parameter_id": p["id"]},
+                                     "display": self._display(p), "parameter_id": p["id"],
+                                     "is_enabled": not self._modulated(track, index, i)},
                                     **(self._mark(track, ("device", index, i)) if track else {}))
                                for i, p in enumerate(device["parameters"])]}
+
+    def _modulated(self, track, device_index, parameter_index):
+        """Whether one of our modulators, switched on, points at this parameter, as the real device would take it over."""
+        for kind, tracks in enumerate((self.tracks, self.returns, [self.master])):
+            if track is None or not any(found is track for found in tracks):
+                continue
+            place = [found is track for found in tracks].index(True)
+            for host in self.tracks + self.returns:
+                for device in host["devices"]:
+                    held = dict((p["name"], p["value"]) for p in device["parameters"])
+                    if device["class_name"] == "MxDeviceAudioEffect" and held.get("Map") == 1 and held.get("Target Kind") == 0 \
+                            and (held["Target Scope"], held["Target Track"], held["Target Device"], held["Target Chain"],
+                                 held["Target Parameter"]) == (kind, place, device_index, -1, parameter_index):
+                        return True
+        return False
 
     def _routing(self, device):
         switch = next((p for p in device["parameters"] if p["name"] == "S/C On"), None)
@@ -440,6 +456,9 @@ class FakeSet:
             return {"items": []}
         presets = [{"name": path.rsplit("/", 1)[1], "uri": "preset:" + path, "is_loadable": True}
                    for path in self.preset_files if path.rsplit("/", 1)[0] == folder]
+        from MCP_Server import max_modulator
+        if "user_library/" + folder == max_modulator.BROWSER_PATH and getattr(self, "modulator_installed", True):
+            presets.append({"name": max_modulator.DEVICE_NAME, "uri": "modulator:", "is_loadable": True})   # listed without its .amxd
         return {"items": presets + [{"name": path.rsplit("/", 1)[1], "uri": "rack:" + path, "is_loadable": True}
                           for path in self.rack_files if path.rsplit("/", 1)[0] == folder]}
 
@@ -452,6 +471,12 @@ class FakeSet:
 
     def _do_load_browser_item(self, params):
         track = self._list(params)[params["track_index"]]
+        if params["item_uri"] == "modulator:":
+            from MCP_Server import max_modulator
+            device = self._device(max_modulator.DEVICE_NAME, "MxDeviceAudioEffect", [("Device On", 1.0, 0, 1, None)] + [
+                (name, initial, low, high, None) for name, (_, _, low, high, initial, _) in sorted(max_modulator.PARAMETERS.items())])
+            track["devices"].append(device)
+            return {"loaded": True, "new_devices": [device["name"]]}
         if params["item_uri"].startswith("preset:"):
             path = params["item_uri"][7:]
             made = self.preset_files[path]
