@@ -49,7 +49,7 @@ EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.17.0"
+SCRIPT_VERSION = "1.18.0"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -836,6 +836,163 @@ def _preset_variations(rack):
                   for index in range(RACK_PRESET_MACROS) if snapshot.value("MacroHasValue.%d" % index) == "true"]
         found.append({"name": _xml_plain(snapshot.value("SnapshotName", "")), "values": values})
     return found
+
+
+# ── a plugin's own state inside a rack preset ────────────────────────────────
+# Live keeps a third-party plugin's state in the preset as hex, 80 characters
+# a line. Vital's state is its preset, JSON, inside the wrapper JUCE puts
+# round a VST3 state: "VstW", a header, then a VST2-style bank chunk ("CcnK",
+# its size, "FBCh", the plugin's four-letter code "Vita", 128 spare bytes, the
+# size of what follows), the JSON, and a closing block that is kept as it is.
+# Seen in files saved by Live 12.4.1 with Vital 1.5.5.
+
+_VITAL_SINE = {"name": "Sin", "num_points": 3, "points": [0.0, 1.0, 0.5, 0.0, 1.0, 1.0], "powers": [0.0, 0.0, 0.0], "smooth": True}
+_VITAL_TRIANGLE = {"name": "Triangle", "num_points": 3, "points": [0.0, 1.0, 0.5, 0.0, 1.0, 1.0], "powers": [0.0, 0.0, 0.0], "smooth": False}
+
+
+def _plain_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and not math.isnan(value) and not math.isinf(value)
+
+
+def vital_state_parts(state):
+    """(bytes before the JSON's size, the preset, bytes after the JSON) of Vital's state, or ValueError."""
+    import struct
+    wrong = ValueError("This plugin's stored state is not laid out as Vital's is; nothing was written")
+    if state[:4] != b"VstW":
+        raise ValueError("That plugin is not Vital; only Vital's own state can be written")
+    if len(state) < 180:
+        raise wrong
+    start = 8 + struct.unpack(">I", state[4:8])[0]
+    if state[start:start + 4] != b"CcnK" or state[start + 8:start + 12] != b"FBCh":
+        raise wrong
+    if state[start + 16:start + 20] != b"Vita":
+        raise ValueError("That plugin is not Vital; only Vital's own state can be written")
+    size_at = start + 156
+    chunk = state[size_at + 4:]
+    if struct.unpack(">I", state[start + 4:start + 8])[0] != len(state) - start - 8 or struct.unpack(">I", state[size_at:size_at + 4])[0] != len(chunk):
+        raise wrong
+    end = chunk.find(b"\x00")
+    if end < 0:
+        raise wrong
+    try:
+        preset = json.loads(chunk[:end].decode("utf-8"))
+    except ValueError:
+        raise wrong
+    if not isinstance(preset, dict) or not isinstance(preset.get("settings"), dict):
+        raise wrong
+    return state[:size_at], preset, chunk[end:]
+
+
+def vital_state_built(head, preset, tail):
+    import struct
+    start = 8 + struct.unpack(">I", head[4:8])[0]
+    chunk = json.dumps(preset, separators=(",", ":")).encode("utf-8") + tail
+    body = head[start + 8:] + struct.pack(">I", len(chunk)) + chunk
+    return head[:start + 4] + struct.pack(">I", len(body)) + body
+
+
+def apply_vital_changes(preset, changes):
+    """Changes as MCP_Server.vital_patch.compile_patch makes them, put onto a
+    Vital preset. Everything is checked before anything is changed. Returns
+    (number of settings changed, modulation slots used)."""
+    if not isinstance(changes, dict) or set(changes) - {"settings", "modulations", "lfo_shapes", "wavetables"}:
+        raise ValueError("Unknown field in a Vital patch; it holds settings, modulations and lfo_shapes")
+    if changes.get("wavetables"):
+        raise ValueError("A wavetable cannot be written into a rack from here; choose it in the rack you save as the source")
+    settings = preset["settings"]
+    wanted = dict(changes.get("settings") or {})
+    shapes = dict(changes.get("lfo_shapes") or {})
+    said = changes.get("modulations") or []
+    if not wanted and not shapes and not said:
+        raise ValueError("The Vital patch changes nothing")
+    for key, value in wanted.items():
+        if not _plain_number(value):
+            raise ValueError("Vital setting %s must be a number" % key)
+        if not _plain_number(settings.get(key)):
+            raise ValueError("%s is not a number setting of the Vital in this rack" % key)
+    table, used = settings.get("modulations"), []
+    if said:
+        if not isinstance(said, list) or not isinstance(table, list):
+            raise ValueError("modulations must be a list, and the Vital in this rack must have a modulation table")
+        table = [dict(row) if isinstance(row, dict) else {"source": "", "destination": ""} for row in table]
+        for entry in said:
+            if not isinstance(entry, dict) or set(entry) - {"source", "destination", "amount", "bipolar"}:
+                raise ValueError("A modulation is {source, destination, amount} and optionally bipolar")
+            source, destination, amount = entry.get("source"), entry.get("destination"), entry.get("amount")
+            if not isinstance(source, str) or not source or not isinstance(destination, str) or not _plain_number(settings.get(destination)):
+                raise ValueError("%r is not a setting of the Vital in this rack that can be modulated" % (destination,))
+            if not _plain_number(amount) or not -1.0 <= amount <= 1.0 or not isinstance(entry.get("bipolar", False), bool):
+                raise ValueError("A modulation's amount must be a number from -1 to 1, and bipolar true or false")
+            slot = next((i for i, row in enumerate(table) if row.get("source") == source and row.get("destination") == destination), None)
+            if slot is None:
+                slot = next((i for i, row in enumerate(table) if not row.get("source") and not row.get("destination")), None)
+                if slot is None:
+                    raise ValueError("The Vital in this rack has no free modulation slot left")
+                table[slot] = {"source": source, "destination": destination}
+                wanted["modulation_%d_bipolar" % (slot + 1)] = 0.0
+                wanted["modulation_%d_bypass" % (slot + 1)] = 0.0
+            wanted["modulation_%d_amount" % (slot + 1)] = float(amount)
+            if "bipolar" in entry:
+                wanted["modulation_%d_bipolar" % (slot + 1)] = 1.0 if entry["bipolar"] else 0.0
+            used.append({"slot": slot + 1, "source": source, "destination": destination})
+    for number, shape in shapes.items():
+        if shape not in ("sine", "triangle") or not str(number).isdigit() or not isinstance(settings.get("lfos"), list) \
+                or not 1 <= int(number) <= len(settings["lfos"]):
+            raise ValueError("lfo_shapes names an LFO of the Vital in this rack and 'sine' or 'triangle'")
+    changed = len([key for key, value in wanted.items() if settings.get(key) != float(value)])
+    for key, value in wanted.items():
+        settings[key] = float(value)
+    if used:
+        settings["modulations"] = table
+    for number, shape in shapes.items():
+        settings["lfos"][int(number) - 1] = dict(_VITAL_SINE if shape == "sine" else _VITAL_TRIANGLE)
+    return changed, used
+
+
+def patch_rack_plugins(text, plugins):
+    """The preset with a plugin's own state rewritten. plugins is a list of
+    {"device": path as describe_rack_preset gives it, "vital": changes}.
+    Returns (the new text, what was done to each)."""
+    import binascii
+    if not isinstance(plugins, list):
+        raise ValueError("plugins must be a list")
+    if not plugins:
+        raise ValueError("Give at least one plugin to write")
+    lines = text.split("\n")
+    top = _preset_tree(lines).child("Ableton")
+    holder = top.child("GroupDevicePreset") if top is not None else None
+    if holder is None:
+        raise ValueError("This file is not a rack preset")
+    by_path = dict((tuple(entry["path"]), entry) for entry in _PresetRack(holder, []).devices)
+    edits, report, seen = [], [], set()
+    for item in plugins:
+        if not isinstance(item, dict) or set(item) - {"device", "vital"}:
+            raise ValueError("Unknown plugin field; a plugin is {device, vital}")
+        path = item.get("device")
+        if not isinstance(path, list) or not isinstance(item.get("vital"), dict):
+            raise ValueError("A plugin needs device, its path in the rack, and vital, the changes to make")
+        if tuple(path) in seen:
+            raise ValueError("The plugin at %r is named twice" % (path,))
+        seen.add(tuple(path))
+        entry = by_path.get(tuple(path))
+        state = entry["node"].child("ProcessorState") if entry is not None else None
+        if state is None:
+            raise ValueError("There is no plugin at %r in this rack; read the preset for the paths" % (path,))
+        try:
+            raw = binascii.unhexlify("".join(line.strip() for line in lines[state.start + 1:state.end]).encode("ascii"))
+        except (ValueError, TypeError, UnicodeError):
+            raise ValueError("This plugin's stored state is not laid out as Vital's is; nothing was written")
+        head, preset, tail = vital_state_parts(raw)
+        changed, used = apply_vital_changes(preset, item["vital"])
+        hexed = binascii.hexlify(vital_state_built(head, preset, tail)).decode("ascii").upper()
+        opening = lines[state.start]
+        pad = opening[:len(opening) - len(opening.lstrip())] + "\t"
+        ending = "\r" if opening.endswith("\r") else ""
+        edits.append((state.start + 1, state.end, [pad + hexed[i:i + 80] + ending for i in range(0, len(hexed), 80)]))
+        report.append({"device": list(path), "plugin": "Vital", "changed": changed, "modulations": used})
+    for start, end, new in sorted(edits, reverse=True):
+        lines[start:end] = new
+    return "\n".join(lines), report
 
 
 def map_rack_preset(text, macros=None, variations=None):
@@ -5427,7 +5584,7 @@ class AbletonMCP(ControlSurface):
         action = params.get("action")
         if action not in ("read", "write"):
             raise ValueError("action must be read or write")
-        if set(params) - ({"action", "source"} | ({"name", "macros", "variations", "chains", "replace"} if action == "write" else set())):
+        if set(params) - ({"action", "source"} | ({"name", "macros", "variations", "chains", "replace", "plugins"} if action == "write" else set())):
             raise ValueError("Unknown rack preset field")
         if action == "write":
             name = params.get("name")
@@ -5467,7 +5624,10 @@ class AbletonMCP(ControlSurface):
                             raise ValueError("Chains can be taken from at most 16 other presets at once")
                         pieces[chain["preset"]] = text_of(chain["preset"])[2]
             mapped = arrange_rack_preset(text, chains, pieces)
-        if chains is None or params.get("macros") or params.get("variations"):
+        plugins, patched = params.get("plugins"), []
+        if plugins is not None:
+            mapped, patched = patch_rack_plugins(mapped, plugins)
+        if (chains is None and plugins is None) or params.get("macros") or params.get("variations"):
             mapped = map_rack_preset(mapped, params.get("macros"), params.get("variations"))
         described = describe_rack_preset(mapped)              # it must still read as a preset
         if os.path.exists(target) and not params.get("replace", False):
@@ -5484,7 +5644,7 @@ class AbletonMCP(ControlSurface):
         os.rename(partial, target)
         return {"path": relative, "file_name": name + ".adg", "browser_path": "user_library/" + "/".join(parts[:-1]), "kind": described["kind"],
                 "macros": [macro for macro in described["macros"] if macro["targets"]], "visible_macros": described["visible_macros"],
-                "variations": described["variations"], "chains": described["chains"]}
+                "variations": described["variations"], "chains": described["chains"], "plugins": patched}
 
     # ── Meters ────────────────────────────────────────────────────────────────
 

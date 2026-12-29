@@ -135,7 +135,10 @@ DESCRIPTIONS = {
         "the source), name, zone: its place on the chain selector as n or [low, high], empty: true to drop its "
         "devices}. A chain can be taken any number of times, which is how one saved synth patch becomes several "
         "chains and how a chain holding another plugin is put in; both racks must be of one kind (instrument "
-        "with instrument). chains is applied first, so macro paths count the new chains. The source is never changed and an existing file is replaced "
+        "with instrument). chains is applied first, so macro paths count the new chains. plugins writes a patch into "
+        "a Vital instance held in the rack, so the patch loads with the rack: each is {device: its path, vital: a "
+        "patch as vital_patch describes it (wavetables excepted: choose those in the rack you save)}; only Vital's "
+        "state can be written. The source is never changed and an existing file is replaced "
         "only with replace. The result gives browser_path and file_name: Live's browser shows the new file a "
         "few seconds later; load it with load_instrument_or_effect, then move each macro to its ends with "
         "set_device_parameter_value and read the display to confirm the mapping. A mapped parameter follows "
@@ -1091,9 +1094,22 @@ def register_tools(mcp, get_connection):
         chains: Annotated[Optional[list[dict[str, Any]]], Field(
             description="With write: the new rack's chains in order, [{\"chain\": index to take, \"preset\": another saved rack to take it from, "
                         "\"name\": text, \"zone\": n or [low, high], \"empty\": true}]. Macro paths then count these chains.")] = None,
+        plugins: Annotated[Optional[list[dict[str, Any]]], Field(
+            description="With write: patches for Vital instances in the rack, [{\"device\": [chain, device], \"vital\": a patch as vital_patch takes it}].")] = None,
     ) -> str:
+        if plugins is not None:
+            from . import vital_patch as vital
+            compiled = []
+            for item in plugins:
+                if not isinstance(item, dict) or set(item) != {"device", "vital"}:
+                    raise ToolError("Each of plugins is {device: [chain, device], vital: {a patch}}. Nothing was written.")
+                try:
+                    compiled.append({"device": item["device"], "vital": vital.compile_patch(item["vital"])})
+                except ValueError as error:
+                    raise ToolError(str(error) + ". Nothing was written.") from None
+            plugins = compiled
         return await send("rack_preset", action=action, source=source, name=name, macros=macros, replace=replace, variations=variations,
-                          chains=chains)
+                          chains=chains, plugins=plugins)
 
     # ── clip properties ──────────────────────────────────────────────────────
     @tool
