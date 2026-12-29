@@ -129,3 +129,35 @@ def test_a_bad_rack_is_refused_with_the_place_named(change, where):
     with pytest.raises(sb.SpecError) as error:
         sb.parse_spec(spec(rack))
     assert where in str(error.value)
+
+
+# ── chains ───────────────────────────────────────────────────────────────────
+
+PIECE = "Presets/Instruments/Instrument Rack/Vital pad.adg"
+CHAINS = [{"chain": 0, "name": "G4", "zone": 0}, {"chain": 0, "preset": PIECE, "name": "Pad", "zone": 1}, {"chain": 0, "empty": True, "name": "Off", "zone": 2}]
+
+
+def test_the_chains_of_a_rack_are_built_from_saved_ones(live):
+    live.rack_files[PIECE] = {"kind": "Instrument", "macros": [], "variations": []}
+    assert build(live, spec(dict(RACK, chains=CHAINS)))["complete"]
+    assert live.rack_files["Presets/Instruments/Instrument Rack/DRN_Tension.adg"]["chains"] == CHAINS
+
+
+def test_a_missing_piece_stops_the_build_before_any_write(live):
+    with pytest.raises(sb.Refused, match="Vital pad"):
+        build(live, spec(dict(RACK, chains=CHAINS)))
+    assert live.writes() == []
+
+
+@pytest.mark.parametrize("chains, where", [
+    ([], "devices[0].chains"),
+    ([{"name": "A"}], "devices[0].chains[0].chain"),
+    ([{"chain": 0, "zone": [5, 2]}], "devices[0].chains[0].zone"),
+    ([{"chain": 0, "preset": "C:/x.adg"}], "devices[0].chains[0].preset"),
+    ([{"chain": 0, "empty": "yes"}], "devices[0].chains[0].empty"),
+    ([{"chain": 0, "devices": []}], "devices[0].chains[0].devices"),
+])
+def test_bad_chains_are_refused_with_the_place_named(chains, where):
+    with pytest.raises(sb.SpecError) as error:
+        sb.parse_spec(spec(dict(RACK, chains=chains)))
+    assert where in str(error.value)

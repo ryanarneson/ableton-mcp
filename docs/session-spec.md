@@ -116,13 +116,28 @@ Done once for each rack layout (its chains and the devices in them), not for eac
 3. Save the rack with the disk icon on its title bar and press Enter in the browser. Saving the set does not write the preset.
 4. Read it with the `rack_preset` tool (action `read`) to see the paths and parameter names the mappings use. A plugin parameter is listed as `id:<number>` with `live_parameter_index`, its place in the plugin's parameter list in Live.
 
-The same saved rack can be used on any number of tracks and in any number of specs, each with its own `name`, mappings and variations. A different layout or a different plugin needs its own saved rack.
+The same saved rack can be used on any number of tracks and in any number of specs, each with its own `name`, mappings and variations.
+
+### Building chains from saved pieces
+
+With `chains`, a rack's layout need not be saved by hand either. Save each instrument patch once as a one-chain rack (the piece), then state the chains wanted:
+
+```json
+"chains": [
+  {"chain": 0, "name": "G4", "zone": 0},
+  {"chain": 0, "name": "G4 again", "zone": 1},
+  {"chain": 0, "preset": "Presets/Instruments/Instrument Rack/Vital pad.adg", "name": "Pad", "zone": 2},
+  {"chain": 0, "empty": true, "name": "Off", "zone": 3}]
+```
+
+A chain can be taken any number of times, from the rack itself or from another saved rack of the same kind (instrument with instrument, audio effect with audio effect). `empty` takes a chain without its devices, for a silent position. `zone` is the chain's place on the chain selector. A copied chain is identical to the one it came from: what differs between two copies (a transposition, say) has to be a Configured parameter that a macro moves, or be saved as its own piece. Mappings a piece already had come with it.
 
 | Field | Value |
 |---|---|
 | `rack` | the saved rack, as `Presets/.../name.adg` in Live's User Library. It is never changed |
 | `name` | the built preset's file name, and the name the rack has on the track and is found by. Not the saved rack's own name |
 | `macros` | the mappings, as the `rack_preset` tool takes them, each with a `name`. Read the saved rack with `rack_preset` (action `read`) for the paths, parameter names and file units to use |
+| `chains` | optional: the built rack's chains in order, each taken from a saved chain: `{"chain": index, "preset": another saved rack (left out: this one), "name", "zone": n or [low, high], "empty": true}`. Left out, the rack keeps the chains it was saved with. Macro `path`s count the new chains |
 | `variations` | macro variations in order: `{"name", "macros": {macro name: value}}`. Text is a value as the macro shows it in Live (`"-4.0 dB"`); a number is the macro's own position, 0 to 127. A macro left out is not stored in that variation |
 | `parameters` | macro positions to set after loading, by macro name, as for any device |
 

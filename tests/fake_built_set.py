@@ -336,7 +336,11 @@ class FakeSet:
             raise RuntimeError("%s already exists; pass replace to write over it" % path)
         for variation in params.get("variations") or []:
             assert all(isinstance(item["value"], (int, float)) and 0 <= item["value"] <= 127 for item in variation["values"])
+        for chain in params.get("chains") or []:
+            if chain.get("preset") is not None and chain["preset"] not in self.rack_files:
+                raise RuntimeError("%s does not exist in the User Library" % chain["preset"])
         made = {"kind": source["kind"], "macros": copy.deepcopy(params.get("macros") or source["macros"]),
+                "chains": copy.deepcopy(params.get("chains") or source.get("chains", [])),
                 "variations": copy.deepcopy(params.get("variations") or source["variations"])}
         if path not in self.rack_files:
             self._unlisted = self.browser_lag

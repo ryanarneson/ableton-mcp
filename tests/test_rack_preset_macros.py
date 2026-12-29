@@ -80,8 +80,9 @@ def rack(kind, branches, index=None, name="", visible=8):
             lines += indent(item, 4)
         mixer = ['<AbletonDevicePreset Id="0">', T + "<Device>", T + T + '<AudioBranchMixerDevice Id="0">', T + T + T + '<UserName Value="" />']
         mixer += indent(parameter("Volume", 1, 0.0003162277571, 1.99526238), 3) + [T + T + "</AudioBranchMixerDevice>", T + "</Device>", "</AbletonDevicePreset>"]
-        lines += [T + T + T + "</DevicePresets>", T + T + T + "<MixerPreset>"] + indent(mixer, 4) + [T + T + T + "</MixerPreset>",
-                  T + T + "</%sBranchPreset>" % kind]
+        lines += [T + T + T + "</DevicePresets>", T + T + T + "<MixerPreset>"] + indent(mixer, 4) + [T + T + T + "</MixerPreset>"]
+        lines += indent(["<BranchSelectorRange>"] + [T + '<%s Value="%d" />' % (tag, number) for tag in ("Min", "Max", "CrossfadeMin", "CrossfadeMax")]
+                        + ["</BranchSelectorRange>"], 3) + [T + T + "</%sBranchPreset>" % kind]
     lines += [T + "</BranchPresets>", "</GroupDevicePreset>"]
     return lines
 
@@ -405,3 +406,92 @@ def test_a_written_preset_says_what_kind_of_rack_it_is(rs, tmp_path):
 def test_loading_a_browser_item_is_given_time_for_slow_plugins(rs):
     """A rack holding two instances of a large synth took longer than ten seconds to open."""
     assert rs.command_timeout({"type": "load_browser_item"}) == rs.LONG_COMMAND_TIMEOUT
+
+
+# ── chains: copied, dropped, renamed, given zones, taken from another preset ──
+
+def other():
+    """Another saved rack: one chain holding a different synth."""
+    return document(rack("AudioEffect", [("Pad", [plugin(0, [(7, -1)])])], name="Piece"))
+
+
+def chains_of(rs, text):
+    return [(chain["name"], chain["zone"]) for chain in rs.describe_rack_preset(text)["chains"]]
+
+
+def test_chains_are_read_with_their_zones(rs):
+    assert chains_of(rs, sample()) == [("Clean", [0, 0]), ("Synth", [1, 1])]
+
+
+def test_a_chain_is_copied_renamed_and_given_a_zone(rs):
+    text = rs.arrange_rack_preset(sample(), [{"chain": 0}, {"chain": 0, "name": "Clean low", "zone": 1}, {"chain": 1, "zone": [2, 5]}])
+    assert chains_of(rs, text) == [("Clean", [0, 0]), ("Clean low", [1, 1]), ("Synth", [2, 5])]
+    described = rs.describe_rack_preset(text)
+    assert [d["path"] for d in described["devices"] if d["class"] == "StereoGain"] == [[0, 0], [1, 0]]
+    assert text.count("<AudioEffectBranchPreset Id=") == 3 + 1 and '<AudioEffectBranchPreset Id="2">' in text   # the rack inside keeps its own
+
+
+def test_chains_are_dropped_and_reordered(rs):
+    assert chains_of(rs, rs.arrange_rack_preset(sample(), [{"chain": 1, "zone": 0}])) == [("Synth", [0, 0])]
+
+
+def test_arranging_the_chains_as_they_are_changes_nothing(rs):
+    assert rs.arrange_rack_preset(sample(), [{"chain": 0}, {"chain": 1}]) == sample()
+
+
+def test_an_empty_chain_is_made_from_one_that_holds_devices(rs):
+    text = rs.arrange_rack_preset(sample(), [{"chain": 0}, {"chain": 0, "empty": True, "name": "Off", "zone": 1}])
+    described = rs.describe_rack_preset(text)
+    assert chains_of(rs, text) == [("Clean", [0, 0]), ("Off", [1, 1])]
+    assert [d["path"] for d in described["devices"] if d["path"][:1] == [1]] == [[1, "mixer"]]
+
+
+def test_a_chain_is_taken_from_another_saved_rack(rs):
+    text = rs.arrange_rack_preset(sample(), [{"chain": 0}, {"chain": 0, "preset": "piece", "zone": 1}], {"piece": other()})
+    described = rs.describe_rack_preset(text)
+    assert chains_of(rs, text) == [("Clean", [0, 0]), ("Pad", [1, 1])]
+    assert [p["name"] for p in find(described, [1, 0])["parameters"]] == ["id:7", "On"]
+    assert described["name"] == "Core"                                    # the rack itself is still the first one
+
+
+def test_new_chains_can_be_mapped_in_the_same_go(rs):
+    text = rs.map_rack_preset(rs.arrange_rack_preset(sample(), [{"chain": 0}, {"chain": 0, "preset": "piece"}], {"piece": other()}),
+                              [{"index": 0, "targets": [{"path": [1, 0], "parameter": "id:7"}]}])
+    assert find(rs.describe_rack_preset(text), [1, 0])["parameters"][0]["macro"] == 0
+
+
+@pytest.mark.parametrize("chains, pieces", [
+    ([], {}),
+    ([{"chain": 5}], {}),
+    ([{"chain": 0, "preset": "missing"}], {}),
+    ([{"chain": 0, "zone": [3, 2]}], {}),
+    ([{"chain": 0, "zone": 128}], {}),
+    ([{"chain": 0, "name": ""}], {}),
+    ([{"chain": 0, "surprise": 1}], {}),
+    ([{"chain": True}], {}),
+    ([{"chain": 0, "preset": "inst"}], {"inst": None}),                   # a chain of another kind of rack
+    ("0", {}),
+])
+def test_a_bad_arrangement_is_refused(rs, chains, pieces):
+    if "inst" in pieces:
+        pieces = {"inst": document(rack("Instrument", [("Keys", [])], name="Keys"))}
+    with pytest.raises(ValueError):
+        rs.arrange_rack_preset(sample(), chains, pieces)
+
+
+def test_the_command_takes_chains_from_other_presets_in_the_user_library(library, rs):
+    inst, folder = library
+    with gzip.open(str(folder / "Piece.adg"), "wb") as handle:
+        handle.write(other().encode("utf-8"))
+    result = inst._cmd_rack_preset({"action": "write", "source": "Presets/Audio Effects/Audio Effect Rack/Core.adg", "name": "Core built",
+                                    "chains": [{"chain": 0}, {"chain": 0, "preset": "Presets/Audio Effects/Audio Effect Rack/Piece.adg", "zone": 1}]})
+    assert [(c["name"], c["zone"]) for c in result["chains"]] == [("Clean", [0, 0]), ("Pad", [1, 1])]
+    assert gzip.open(str(folder / "Piece.adg")).read().decode("utf-8") == other()
+
+
+def test_the_command_refuses_a_piece_outside_the_user_library(library):
+    inst, folder = library
+    with pytest.raises(ValueError):
+        inst._cmd_rack_preset({"action": "write", "source": "Presets/Audio Effects/Audio Effect Rack/Core.adg", "name": "X",
+                               "chains": [{"chain": 0, "preset": "../../elsewhere.adg"}]})
+    assert not (folder / "X.adg").exists()
