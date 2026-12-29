@@ -22,6 +22,7 @@ BATCH = 32
 METER_FLOOR_DB, METER_CEILING_DB = -70.0, 6.0          # what Live's meters can show
 LEVEL_TOLERANCE_DB = 0.5
 LEVELS_NOT_CHECKED = "levels (they are read from the meters while Live plays: run the levels action)"
+EXPORTS_NOT_CHECKED = "exports (they are files on disk: run the exports action on the folder they are in)"
 AUTOMATION_BATCH = 8
 AUTOMATION_SAMPLES = 8
 PHASES = ("song", "structure", "devices", "settings", "clips", "locators", "automation")
@@ -588,7 +589,7 @@ def _check_state_table(check, table, tempo, not_regular):
 def parse_spec(data):
     """Check a spec and return it with every optional part filled in. Raises SpecError."""
     check = _Check()
-    if not check.keys(data, "", ("name", "tempo", "tracks", "returns", "master", "locators", "automation", "state_table", "manual", "measure")):
+    if not check.keys(data, "", ("name", "tempo", "tracks", "returns", "master", "locators", "automation", "state_table", "manual", "measure", "exports")):
         raise SpecError(check.problems)
     tempo = data.get("tempo")
     if tempo is not None and not check.number(tempo, "tempo", 20, 999):
@@ -635,9 +636,28 @@ def parse_spec(data):
             check.bad("measure.tolerance_db", "must be above 0 and at most 12")
     elif window is None and targets:
         check.bad("measure", "is required when a track has a level target: {\"from\": time, \"seconds\": how long to play}")
+    files = set()
+    for index, export in check.items(data.get("exports", []), "exports"):
+        where = "exports[%d]" % index
+        if not check.keys(export, where, ("name", "file", "expect"), ("name", "file", "expect")):
+            continue
+        if "name" in export:
+            check.text(export["name"], where + ".name")
+        if "file" in export and check.text(export["file"], where + ".file"):
+            if not _FILE_NAME.fullmatch(export["file"]):
+                check.bad(where + ".file", "must be a plain file name, without a folder")
+            elif export["file"].lower() in files:
+                check.bad(where + ".file", "is the file of another export")
+            files.add(export["file"].lower())
+        if "expect" in export:
+            from . import export_checks
+            try:
+                export_checks.expectations(export["expect"])
+            except ValueError as error:
+                check.bad(where + ".expect", str(error))
     if check.problems:
         raise SpecError(check.problems)
-    return {"name": data.get("name"), "tempo": None if tempo is None else float(tempo),
+    return {"name": data.get("name"), "tempo": None if tempo is None else float(tempo), "exports": list(data.get("exports", [])),
             "tracks": list(data.get("tracks", [])), "returns": list(data.get("returns", [])), "master": data.get("master"),
             "locators": list(data.get("locators", [])), "automation": list(data.get("automation", [])),
             "state_table": data.get("state_table"), "manual": list(data.get("manual", [])), "measure": data.get("measure")}
@@ -1271,6 +1291,8 @@ def audit(spec, send):
             found += automation_differences(spec, state, live)
     if _level_targets(spec):
         skipped.append(LEVELS_NOT_CHECKED)
+    if spec["exports"]:
+        skipped.append(EXPORTS_NOT_CHECKED)
     return _report(spec, state, found, skipped=skipped)
 
 
@@ -1501,6 +1523,8 @@ def build(spec, send, sleep=None):
             found += automation_differences(spec, state, live)
     if _level_targets(spec):
         skipped.append(LEVELS_NOT_CHECKED)
+    if spec["exports"]:
+        skipped.append(EXPORTS_NOT_CHECKED)
     return _report(spec, state, found, applied, failed, skipped)
 
 
@@ -1630,6 +1654,58 @@ def describe_levels(report):
     return "\n".join(lines)
 
 
+# ── exports ──────────────────────────────────────────────────────────────────
+
+def exports(spec, folder):
+    """Measure each exported file the spec lists, in `folder`, against what
+    the spec asks of it. Reads files only; Live is not needed."""
+    import os
+    from . import export_checks
+    if not spec["exports"]:
+        raise Refused(["the spec has no exports: list them as \"exports\": [{\"name\", \"file\", \"expect\": {...}}]"])
+    if not os.path.isdir(folder):
+        raise Refused(["%s is not a folder" % folder])
+    try:
+        from .ears import whole_file
+    except ImportError:
+        raise Refused(["measuring audio files needs the analysis extras: install ableton-mcp[analysis]"])
+    rows = []
+    for export in spec["exports"]:
+        row = {"name": export["name"], "file": export["file"], "status": "missing", "checks": []}
+        path = os.path.join(os.path.abspath(folder), export["file"])
+        if os.path.isfile(path):
+            try:
+                result = export_checks.judge(whole_file.measure_file(path), export_checks.expectations(export["expect"]))
+            except ValueError as error:
+                row.update(status="unreadable", reason=str(error))
+            else:
+                loud = result["measured"]["loudness"]
+                row.update(status="ok" if result["passed"] else "failed", checks=result["checks"], duration_s=result["measured"]["duration_s"],
+                           integrated_lufs=loud["integrated_lufs"], true_peak_dbtp=loud["true_peak_dbtp"],
+                           sample_peak_dbfs=loud["sample_peak_dbfs"], loudness_range_lu=loud["loudness_range_lu"])
+        rows.append(row)
+    return {"spec": spec["name"], "complete": all(row["status"] == "ok" for row in rows), "folder": folder, "exports": rows}
+
+
+def describe_exports(report):
+    """An exports report as lines a person can read."""
+    lines = ["%s: exports %s (in %s)" % (report["spec"] or "session", "pass" if report["complete"] else "do NOT pass yet", report["folder"])]
+    for row in report["exports"]:
+        label = "%s (%s)" % (row["name"], row["file"])
+        if row["status"] == "missing":
+            lines.append("  diff  %s: not exported yet" % label)
+        elif row["status"] == "unreadable":
+            lines.append("  STUCK %s: %s" % (label, row["reason"]))
+        else:
+            figures = "%s LUFS, true peak %s dBTP, %g s" % (row["integrated_lufs"], row["true_peak_dbtp"], row["duration_s"])
+            if row["status"] == "ok":
+                lines.append("  ok    %s: %s" % (label, figures))
+            for check in row["checks"]:
+                if not check["ok"]:
+                    lines.append("  diff  %s: %s is %s, wanted %s" % (label, check["check"], check["found"], check["wanted"]))
+    return "\n".join(lines)
+
+
 # ── command line ─────────────────────────────────────────────────────────────
 
 def describe(report):
@@ -1651,22 +1727,30 @@ def describe(report):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Build the open Live set from a session spec, or audit it against one.")
-    parser.add_argument("action", choices=("audit", "build", "check", "levels"),
+    parser.add_argument("action", choices=("audit", "build", "check", "levels", "exports"),
                         help="audit: compare, change nothing. build: write what differs. check: only check the spec file. "
-                             "levels: play the spec's measure window and compare each track's peak with its target.")
+                             "levels: play the spec's measure window and compare each track's peak with its target. "
+                             "exports: measure the exported files the spec lists (no Live needed).")
     parser.add_argument("spec", help="path to the spec (JSON)")
     parser.add_argument("--target", help="a named Live from targets.json (default: ABLETON_TARGET or this machine)")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
     parser.add_argument("--set", action="store_true", help="with levels: turn each track's gain device to reach its target")
+    parser.add_argument("--folder", help="with exports: the folder the exported files are in (default: the spec's own folder)")
     options = parser.parse_args(argv)
     if options.set and options.action != "levels":
         parser.error("--set goes with the levels action")
+    if options.folder and options.action != "exports":
+        parser.error("--folder goes with the exports action")
     try:
         spec = load_spec(options.spec)
         if options.action == "check":
             print("The spec is well formed.")
             return 0
         import os
+        if options.action == "exports":
+            report = exports(spec, options.folder or os.path.dirname(os.path.abspath(options.spec)))
+            print(json.dumps(report, indent=2) if options.json else describe_exports(report))
+            return 0 if report["complete"] else 1
         if options.target:
             os.environ["ABLETON_TARGET"] = options.target
         from . import server

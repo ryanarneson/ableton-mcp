@@ -7,6 +7,8 @@ A parameter left as None is not sent, so the script's own defaults apply.
 """
 import asyncio
 import json
+import os
+import re
 from typing import Annotated, Any, Literal, Optional, Union
 
 from mcp.server.fastmcp.exceptions import ToolError
@@ -46,7 +48,8 @@ ExpectedClass = Annotated[Optional[str], Field(description="Optional extra check
 
 # Tools that are carried out by this server through many script commands,
 # rather than being one script command of the same name.
-SERVER_SIDE_TOOLS = frozenset(("audit_session", "build_session", "measure_levels", "stage_levels"))
+SERVER_SIDE_TOOLS = frozenset(("audit_session", "build_session", "measure_levels", "stage_levels",
+                              "measure_audio_file", "check_audio_file", "compare_audio_files", "check_exports"))
 
 DESCRIPTIONS = {
     "get_transport": "Read transport and runtime-supported song settings. Unsupported properties return null with an explanation. No version assumption.",
@@ -166,6 +169,31 @@ DESCRIPTIONS = {
         "checked: automation is only read while Live is stopped), manual (steps the spec lists for a person) and "
         "not_in_spec (tracks in Live the spec does not name). Reading automation moves the playhead and puts it "
         "back. A spec with a mistake is refused with every mistake listed, before Live is contacted."),
+    "measure_audio_file": (
+        "Measure a whole audio file of any length (an exported track or stem): integrated, short-term and momentary "
+        "loudness (LUFS, BS.1770-4), loudness range, true peak (4x oversampled) and where it is, sample peak, RMS, "
+        "format (sample rate, bit depth, channels), length, silence at the head and tail, clipped samples, stereo "
+        "correlation and width, and the share of energy in six bands. The file is read from the machine running "
+        "the MCP server, by absolute path (a Windows path is read through /mnt when the server runs in WSL); Live "
+        "is not involved and the file is never changed. Needs the analysis extras. For rhythm, key and a detailed "
+        "spectrum of up to two minutes use analyze_audio_file."),
+    "check_audio_file": (
+        "Measure an audio file as measure_audio_file does and hold it against expect, an object of checks: "
+        "sample_rate, bit_depth, channels, length (seconds or '4:00', with length_tolerance_s), lufs (a figure with "
+        "lufs_tolerance, 0.5 unless given, or [low, high]), true_peak_max_dbtp, peak_max_dbfs, head_silence_max_s, "
+        "tail_silence_min_s, tail_silence_max_s, file_name (a name or a pattern such as 'T?_OUT_4min.wav') and "
+        "mono_compatible (true). Clipped samples fail a file whatever was asked. Returns passed, each check with "
+        "wanted, found and ok, and the measurements. The file is read from the machine running the MCP server."),
+    "compare_audio_files": (
+        "Compare an audio file with a reference, both of any length: the loudness difference in LU, the gain that "
+        "would match the file to the reference and the true peak it would then have, and, with loudness out of the "
+        "picture, the difference per frequency band, in loudness range and in stereo width (file minus reference). "
+        "summary names the differences worth acting on. Both files are read from the machine running the MCP server."),
+    "check_exports": (
+        "Measure the exported files a session spec lists under exports ({name, file, expect}; docs/session-spec.md) "
+        "in one folder, each against its own expectations as in check_audio_file. Give exactly one of spec_path or "
+        "spec, and the folder as an absolute path on the machine running the MCP server. A file that is not there "
+        "yet is reported as missing. Live is not involved."),
     "stage_levels": (
         "Compare the peak each track reaches with the level target its session spec gives it (a track's level: "
         "{peak_db} and the spec's measure window; docs/session-spec.md). Give exactly one of spec_path or spec. "
@@ -282,6 +310,22 @@ def live_path(path: Any) -> Any:
             _check_path_for_live_machine(path)
         except ValueError as error:
             raise ToolError(str(error)) from error
+    return path
+
+
+def server_path(path: str, mounted=os.path.isdir) -> str:
+    """A path as this server can open it. Live on Windows names a file
+    C:\\..., and a server running in WSL reaches the same file under /mnt/c."""
+    drive = re.match(r"^([A-Za-z]):[\\/](.*)$", path) if isinstance(path, str) else None
+    if drive and os.name == "posix" and mounted("/mnt/" + drive.group(1).lower()):
+        return "/mnt/%s/%s" % (drive.group(1).lower(), drive.group(2).replace("\\", "/"))
+    return path
+
+
+def _absolute(path: str, name: str = "path") -> str:
+    path = server_path(path)
+    if not isinstance(path, str) or not os.path.isabs(path):
+        raise ToolError(f"{name} must be an absolute path on the machine running the MCP server (got {path!r})")
     return path
 
 
@@ -739,6 +783,60 @@ def register_tools(mcp, get_connection):
         from . import session_builder
         return await run_session(lambda parsed, send_command: session_builder.levels(parsed, send_command, apply=bool(apply)),
                                  spec_path, spec, needs=("batch", "get_structure", "watch_meters"))
+
+    # ── audio files ──────────────────────────────────────────────────────────
+    async def with_ears(work) -> str:
+        try:
+            from .ears import whole_file
+        except ImportError as error:
+            raise ToolError("Install ableton-mcp[analysis] to measure audio files") from error
+        try:
+            return json.dumps(await asyncio.to_thread(work, whole_file), allow_nan=False)
+        except ValueError as error:
+            raise ToolError(str(error)) from None
+
+    AudioPath = Annotated[str, Field(description="Absolute path of the audio file on the machine running the MCP server.")]
+
+    @tool
+    async def measure_audio_file(path: AudioPath) -> str:
+        path = _absolute(path)
+        return await with_ears(lambda whole_file: whole_file.measure_file(path))
+
+    @tool
+    async def check_audio_file(
+        path: AudioPath,
+        expect: Annotated[dict[str, Any], Field(description="The checks, e.g. {\"lufs\": [-22, -20], \"true_peak_max_dbtp\": -1, \"bit_depth\": 24}.")],
+    ) -> str:
+        from . import export_checks
+        path = _absolute(path)
+        try:
+            export_checks.expectations(expect)
+        except ValueError as error:
+            raise ToolError(str(error) + ". Nothing was read.") from None
+        return await with_ears(lambda whole_file: whole_file.check_file(path, expect))
+
+    @tool
+    async def compare_audio_files(
+        path: AudioPath,
+        reference: Annotated[str, Field(description="Absolute path of the reference file on the machine running the MCP server.")],
+    ) -> str:
+        path, reference = _absolute(path), _absolute(reference, "reference")
+        return await with_ears(lambda whole_file: whole_file.compare_files(path, reference))
+
+    @tool
+    async def check_exports(
+        folder: Annotated[str, Field(description="Absolute path of the folder holding the exported files, on the machine running the MCP server.")],
+        spec_path: SpecPath = None, spec: SpecObject = None,
+    ) -> str:
+        from . import session_builder
+        folder = _absolute(folder, "folder")
+        if (spec_path is None) == (spec is None):
+            raise ToolError("Give exactly one of spec_path or spec.")
+        try:
+            parsed = session_builder.load_spec(spec_path) if spec is None else session_builder.parse_spec(spec)
+            return json.dumps(await asyncio.to_thread(session_builder.exports, parsed, folder), allow_nan=False)
+        except (session_builder.SpecError, session_builder.Refused) as error:
+            raise ToolError(str(error)) from None
 
     @tool
     async def rack_preset(
