@@ -203,8 +203,29 @@ def _saved_rack(path):
 
 def _check_rack(check, device, where):
     """A rack built from one the user saved: {rack, name, macros, variations, parameters}."""
-    if not check.keys(device, where, ("rack", "name", "macros", "variations", "parameters", "chains"), ("rack", "name", "macros")):
+    if not check.keys(device, where, ("rack", "name", "macros", "variations", "parameters", "chains", "plugins"), ("rack", "name")):
         return
+    if "macros" not in device and "plugins" not in device:
+        check.bad(where, "needs macros, plugins or both: a rack is built to map its macros or to carry a plugin's patch")
+    paths = []
+    for number, item in check.items(device.get("plugins", []), where + ".plugins"):
+        place = "%s.plugins[%d]" % (where, number)
+        if not check.keys(item, place, ("device", "vital"), ("device", "vital")):
+            continue
+        path = item.get("device")
+        if not isinstance(path, list) or not path or not all(isinstance(n, int) and not isinstance(n, bool) and n >= 0 for n in path):
+            check.bad(place + ".device", "must be the plugin's place in the rack as [chain, device]")
+        elif path in paths:
+            check.bad(place + ".device", "names a plugin that another entry already patches")
+        paths.append(path)
+        try:
+            from . import vital_patch
+            if vital_patch.compile_patch(item.get("vital"))["wavetables"]:
+                check.bad(place + ".vital", "cannot set a wavetable inside a rack; choose it in the rack you save as the source")
+        except ValueError as error:
+            check.bad(place + ".vital", str(error))
+    if "plugins" in device and isinstance(device["plugins"], list) and not device["plugins"]:
+        check.bad(where + ".plugins", "must list at least one plugin")
     for number, chain in check.items(device.get("chains", []), where + ".chains"):
         place = "%s.chains[%d]" % (where, number)
         if not check.keys(chain, place, ("chain", "preset", "name", "zone", "empty"), ("chain",)):
@@ -1370,11 +1391,16 @@ def _load_rack(live, fix, sleep, notes):
     variations. A variation stated as Live shows it (\"-6 dB\") is turned into
     a macro position by setting the loaded macro and reading it back."""
     rack, address = fix["rack"], {"track_index": fix["track_index"], "track_type": fix["track_type"]}
-    index_of = dict((macro["name"], macro["index"]) for macro in rack["macros"])
+    index_of = dict((macro["name"], macro["index"]) for macro in rack.get("macros", []))
     variations = rack.get("variations", [])
     direct = all(not isinstance(value, str) for variation in variations for value in variation["macros"].values())
     def write(found=None):
-        fields = {"action": "write", "source": rack["rack"], "name": rack["name"], "macros": rack["macros"], "replace": True}
+        fields = {"action": "write", "source": rack["rack"], "name": rack["name"], "replace": True}
+        if rack.get("macros"):
+            fields["macros"] = rack["macros"]
+        if rack.get("plugins"):
+            from . import vital_patch
+            fields["plugins"] = [{"device": item["device"], "vital": vital_patch.compile_patch(item["vital"])} for item in rack["plugins"]]
         if rack.get("chains"):
             fields["chains"] = rack["chains"]
         if found:

@@ -138,10 +138,11 @@ A chain can be taken any number of times, from the rack itself or from another s
 |---|---|
 | `rack` | the saved rack, as `Presets/.../name.adg` in Live's User Library. It is never changed |
 | `name` | the built preset's file name, and the name the rack has on the track and is found by. Not the saved rack's own name |
-| `macros` | the mappings, as the `rack_preset` tool takes them, each with a `name`. Read the saved rack with `rack_preset` (action `read`) for the paths, parameter names and file units to use |
+| `macros` | the mappings (may be left out when the rack only carries `plugins`), as the `rack_preset` tool takes them, each with a `name`. Read the saved rack with `rack_preset` (action `read`) for the paths, parameter names and file units to use |
 | `chains` | optional: the built rack's chains in order, each taken from a saved chain: `{"chain": index, "preset": another saved rack (left out: this one), "name", "zone": n or [low, high], "empty": true}`. Left out, the rack keeps the chains it was saved with. Macro `path`s count the new chains |
 | `variations` | macro variations in order: `{"name", "macros": {macro name: value}}`. Text is a value as the macro shows it in Live (`"-4.0 dB"`); a number is the macro's own position, 0 to 127. A macro left out is not stored in that variation |
 | `parameters` | macro positions to set after loading, by macro name, as for any device |
+| `plugins` | optional: patches for Vital instances in the rack, `[{"device": [chain, device], "vital": {a patch}}]`. See [vital-patches.md](vital-patches.md). A rack needs `macros`, `plugins` or both |
 
 Notes:
 

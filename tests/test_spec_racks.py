@@ -177,3 +177,45 @@ def test_a_rack_live_does_not_load_is_reported_with_the_likely_cause(live):
     live.fail_on["load_browser_item"] = "Host completion was not observed; outcome unknown; do not automatically retry"
     report = build(live)
     assert not report["complete"] and "browser" in report["failed"]["message"] and "restart" in report["failed"]["message"].lower()
+
+
+# ── a Vital patch in the rack ────────────────────────────────────────────────
+
+VITAL = [{"device": [0, 0], "vital": {"osc_1": {"level": "100%"}, "voice": {"polyphony": 1}}}]
+
+
+def test_a_vital_patch_is_written_into_the_rack_as_vitals_own_settings(live):
+    assert build(live, spec(dict(RACK, plugins=VITAL)))["complete"]
+    written = [params for _, params in live.commands("rack_preset") if params["action"] == "write"]
+    assert written[0]["plugins"] == [{"device": [0, 0], "vital": {
+        "settings": {"osc_1_level": 1.0, "polyphony": 1.0}, "modulations": [], "lfo_shapes": {}, "wavetables": {}}}]
+
+
+def test_a_rack_that_only_carries_a_patch_needs_no_macros(live):
+    rack = {"rack": SOURCE, "name": "DRN_CoreA", "plugins": VITAL}
+    assert build(live, spec(rack))["complete"] and rack_on(live)[0]["name"] == "DRN_CoreA"
+    written = [params for _, params in live.commands("rack_preset") if params["action"] == "write"]
+    assert "macros" not in written[0] and written[0]["plugins"][0]["device"] == [0, 0]
+    live.sent.clear()
+    assert build(live, spec(rack))["applied"] == [] and live.writes() == []
+
+
+@pytest.mark.parametrize("plugins, where", [
+    ([{"device": [0, 0], "vital": {"osc_1": {"level": 3}}}], "devices[0].plugins[0].vital"),
+    ([{"device": [0, 0], "vital": {"lfo_1": {"rate_hz": 0.003}}}], "devices[0].plugins[0].vital"),
+    ([{"device": "first", "vital": {"voice": {"polyphony": 1}}}], "devices[0].plugins[0].device"),
+    ([{"device": [0, 0]}], "devices[0].plugins[0]"),
+    ([{"device": [0, 0], "vital": {"voice": {"polyphony": 1}}}] * 2, "devices[0].plugins[1].device"),
+    ([{"device": [0, 0], "vital": {"osc_1": {"wavetable": "C:/x.vitaltable"}}}], "devices[0].plugins[0].vital"),
+    ([], "devices[0].plugins"),
+])
+def test_a_bad_patch_is_refused_with_the_place_named(plugins, where):
+    with pytest.raises(sb.SpecError) as error:
+        sb.parse_spec(spec(dict(copy.deepcopy(RACK), plugins=plugins)))
+    assert where in str(error.value)
+
+
+def test_a_rack_needs_macros_or_a_patch():
+    with pytest.raises(sb.SpecError) as error:
+        sb.parse_spec(spec({"rack": SOURCE, "name": "Bare"}))
+    assert "devices[0]" in str(error.value) and "macros" in str(error.value)

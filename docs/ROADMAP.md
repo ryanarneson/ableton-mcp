@@ -105,7 +105,7 @@ Still to do for racks: comparing the mappings and variation values of a rack alr
 - Set-file patching for the master template only: Follow Actions, pre/post sends, real clip fades.
 - Menu and key driving on the Live machine, kept to a short list and added last: save, Save As, freeze, flatten, export. Separate code for Windows and Mac.
 - Sample into Granulator III and impulse response into Convolution Reverb Pro: by generated device preset if that works; Hybrid Reverb and Simpler are the supported route.
-- Third-party plugin internals: write the plugin's own preset file where the format is open (Vital's is JSON) for one-click loading.
+- Third-party plugin internals. **Done for Vital (script 1.18.0, 87 tools; see [vital-patches.md](vital-patches.md)):** a patch in readable units is written as a `.vital` preset, or into the Vital held in a saved rack. Found: Live stores a VST3's state in the preset as hex; Vital's is its preset JSON inside JUCE's wrapper ("VstW", then a "CcnK"/"FBCh" bank chunk coded "Vita", two length fields, a closing block), which rebuilds byte for byte. Vital's slowest LFO is 0.0078 Hz. Pigments, Tranquility and Pro-R 2 keep their state in closed formats and stay as saved.
 - Equivalents instead of the real thing: fades and crossfades as volume automation; a reversed clip as a reversed file.
 - Hard stops: project sample rate and buffer size (Live preferences); plugins that expose neither parameters nor a writable preset format; installing or licensing plugins.
 
