@@ -14,10 +14,22 @@
         "sidechain": {"from": "Voice", "channel": "Post FX"}}
      ]},
     {"name": "Drone", "kind": "midi", "output": "Drone Bus", "sends": {"Hall": "-12 dB"},
-     "devices": [{"device": "Wavetable"}, {"device": "EQ Eight", "name": "Tilt"}]},
+     "devices": [{"device": "Wavetable"}, {"device": "EQ Eight", "name": "Tilt"}],
+     "clips": [{"name": "Root", "start": "0:00", "end": "4:00",
+                "note": "One note held for the whole clip. Note names count middle C as C4; Live shows this key as F#1.",
+                "notes": [{"pitch": "F#2"}]}]},
     {"name": "Voice", "kind": "audio", "output": "Drone Bus", "panning": 0.2, "sends": {"Hall": "-18 dB"}}
   ],
   "locators": [{"time": "0:00", "name": "Start"}],
+  "automation": [
+    {"note": "A slow LFO written as automation: one swing of the pan every 100 seconds.",
+     "track": "Voice", "parameter": "panning",
+     "lfo": {"from": "0:00", "to": "4:00", "rate_hz": 0.01, "low": -0.3, "high": 0.3}}
+  ],
+  "exports": [
+    {"name": "Mix", "file": "example-mix.wav",
+     "expect": {"length": "4:00", "lufs": [-22, -18], "true_peak_max_dbtp": -1, "bit_depth": 24}}
+  ],
   "state_table": {
     "note": "One row per parameter, one value per state. null means 'as in the state before'.",
     "states": [
