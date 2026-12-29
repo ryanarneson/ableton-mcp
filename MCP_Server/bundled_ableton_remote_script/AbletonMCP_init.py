@@ -3296,10 +3296,23 @@ class AbletonMCP(ControlSurface):
             except (AttributeError, RuntimeError, TypeError, ValueError): return None
         def kind(track):
             return "midi" if getattr(track, "has_midi_input", False) else "audio"
-        return {"tracks": [self._target_record(t, track_index=i, track_type="track", kind=kind(t), color_index=colour(t)) for i, t in enumerate(tracks[:limit])],
+        return {"tracks": [self._target_record(t, track_index=i, track_type="track", color_index=colour(t), **self._group_fields(t, tracks))
+                           for i, t in enumerate(tracks[:limit])],
                 "returns": [self._target_record(t, track_index=i, track_type="return", kind="return", color_index=colour(t)) for i, t in enumerate(returns[:limit])],
                 "scenes": [self._target_record(s, scene_index=i) for i, s in enumerate(scenes[:limit])],
                 "truncated": len(tracks) > limit or len(scenes) > limit or len(returns) > limit}
+
+    def _group_fields(self, track, tracks=None):
+        """kind (group, midi or audio) and, for a track inside a group, the index of its group track."""
+        tracks = list(self._song.tracks) if tracks is None else tracks
+        try:
+            group = track.group_track
+        except (AttributeError, RuntimeError):
+            group = None
+        inside = None if group is None else next((i for i, other in enumerate(tracks) if same_live_object(other, group)), None)
+        if getattr(track, "is_foldable", False):
+            return {"kind": "group", "group_index": inside}
+        return {"kind": "midi" if getattr(track, "has_midi_input", False) else "audio", "group_index": inside}
 
     def _resolve_scene(self, params):
         scenes = self._song.scenes
@@ -3340,8 +3353,10 @@ class AbletonMCP(ControlSurface):
         actions = {"create_track", "create_scene", "duplicate_track", "duplicate_scene", "duplicate_clip", "delete_track", "delete_scene", "delete_clip", "rename_track", "rename_scene", "rename_clip"}
         if action not in actions:
             raise ValueError("Unsupported structural action")
-        if set(params) - {"action", "track_index", "track_type", "target_id", "expected_track_name", "scene_index", "scene_id", "clip_index", "clip_id", "destination_index", "destination_slot_id", "kind", "name", "clip_length"}:
+        if set(params) - {"action", "track_index", "track_type", "target_id", "expected_track_name", "scene_index", "scene_id", "clip_index", "clip_id", "destination_index", "destination_slot_id", "kind", "name", "clip_length", "index"}:
             raise ValueError("Unknown structural field")
+        if "index" in params and action != "create_track":
+            raise ValueError("index goes with create_track")
         self._check_safety("edit_structure", category=self._safety_category("edit_structure", params))
         name = params.get("name")
         if name is not None and (not isinstance(name, str) or len(name) > 256):
@@ -3353,6 +3368,12 @@ class AbletonMCP(ControlSurface):
             if kind not in ("midi", "audio", "return"):
                 raise ValueError("kind must be midi, audio or return")
             listed = "return" if kind == "return" else "track"
+            at = -1
+            if "index" in params:
+                # A track created where a track of a group stands joins that group; Live has no other way in.
+                if kind == "return":
+                    raise ValueError("index is for midi and audio tracks; a return goes to the end")
+                at = strict_index(params["index"], "index", len(self._song.tracks))
             cleanup_owned = lambda owned: self._owned_track_cleanup(owned, listed)
             length = finite_number(params["clip_length"], "clip_length", .001, 65536) if "clip_length" in params else None
             if length is not None and (kind != "midi" or not self._song.scenes):
@@ -3361,7 +3382,7 @@ class AbletonMCP(ControlSurface):
                 track = self._create_owned(lambda: self._song.return_tracks, self._song.create_return_track, cleanup_owned)
             else:
                 track = self._create_owned(lambda: self._song.tracks,
-                    lambda: getattr(self._song, "create_" + kind + "_track")(-1), cleanup_owned)
+                    lambda: getattr(self._song, "create_" + kind + "_track")(at), cleanup_owned)
             try:
                 if name is not None: track.name = name
                 if length is not None:
@@ -3376,6 +3397,8 @@ class AbletonMCP(ControlSurface):
             def report():
                 index = next((i for i, current in enumerate(self._track_list(listed)) if same_live_object(current, track)), None)
                 if index is None: raise CommandFailure("stale_target", "Created track disappeared")
+                if listed == "track":
+                    return self._target_record(track, track_index=index, track_type=listed, group_index=self._group_fields(track)["group_index"])
                 return self._target_record(track, track_index=index, track_type=listed)
             return DeferredOperation(report, lambda failed: cleanup_owned(track) if failed else None)
         if action in ("create_scene", "duplicate_scene", "delete_scene", "rename_scene"):
@@ -3416,9 +3439,34 @@ class AbletonMCP(ControlSurface):
                 return {"deleted": True}
             return DeferredOperation(deleted)
         if action == "duplicate_track":
-            owned = self._create_owned(lambda: self._song.tracks,
-                lambda: self._song.duplicate_track(index), self._owned_track_cleanup)
-            return DeferredOperation(lambda: self._target_record(owned, track_index=next(i for i, t in enumerate(self._song.tracks) if same_live_object(t, owned))), lambda failed: self._owned_track_cleanup(owned) if failed else None)
+            if not getattr(track, "is_foldable", False):
+                owned = self._create_owned(lambda: self._song.tracks,
+                    lambda: self._song.duplicate_track(index), self._owned_track_cleanup)
+                inside = None
+            else:
+                # A group comes with its tracks: the new group is the one new track that is in none of the other new ones.
+                before = list(self._song.tracks)
+                self._song.duplicate_track(index)
+                fresh = [t for t in self._song.tracks if not any(same_live_object(t, old) for old in before)]
+                def top(candidate):
+                    group = getattr(candidate, "group_track", None)
+                    return not any(same_live_object(group, other) for other in fresh) if group is not None else True
+                tops = [t for t in fresh if top(t)]
+                if len(tops) != 1 or not getattr(tops[0], "is_foldable", False):
+                    raise CommandFailure("ownership_unknown", "Cannot identify the duplicated group; inspect the set before retrying")
+                owned, inside = tops[0], len(fresh) - 1
+            try:
+                if name is not None: owned.name = name
+            except Exception as error:
+                self._owned_track_cleanup(owned)
+                raise CommandFailure("compound_create_failed", str(error), {"rollback_requested": True})
+            def duplicated():
+                at = next(i for i, t in enumerate(self._song.tracks) if same_live_object(t, owned))
+                record = self._target_record(owned, track_index=at)
+                if inside is not None:
+                    record.update(kind="group", tracks_inside=inside)
+                return record
+            return DeferredOperation(duplicated, lambda failed: self._owned_track_cleanup(owned) if failed else None)
         slots = track.clip_slots
         slot = slots[strict_index(params.get("clip_index"), "clip_index", len(slots))]
         if not slot.has_clip: raise ValueError("Source clip slot is empty")

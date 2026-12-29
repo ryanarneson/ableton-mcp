@@ -51,7 +51,7 @@ class FakeSet:
     def _track(self, name, kind):
         return {"id": self._id() if hasattr(self, "_next") else "id0", "name": name, "kind": kind, "color_index": 0,
                 "volume": 0.85, "panning": 0.0, "mute": False, "sends": [0.0] * len(getattr(self, "returns", [])),
-                "input": "Ext. In", "output": "Main", "monitoring": "auto", "devices": [], "automation": {}, "clips": []}
+                "input": "Ext. In", "output": "Main", "monitoring": "auto", "devices": [], "automation": {}, "clips": [], "group": None}
 
     def _device(self, name, class_name, parameters, extra=None):
         extra = extra or {}
@@ -66,6 +66,12 @@ class FakeSet:
         track.update(fields)
         self.tracks.append(track)
         return track
+
+    def add_group(self, name, inner):
+        """A group track holding one MIDI track, as a template's seed group does."""
+        group = self.add_track(name, "group")
+        self.add_track(inner, "midi", group=group["id"])
+        return group
 
     def add_return(self, name):
         track = self._track("%s-%s" % ("ABCDEFGHIJKL"[len(self.returns)], name), "return")      # Live adds the letter
@@ -272,10 +278,39 @@ class FakeSet:
         def rows(tracks, kind):
             return [{"name": t["name"], "target_id": t["id"], "track_index": i, "track_type": kind,
                      "kind": t["kind"], "color_index": t["color_index"]} for i, t in enumerate(tracks)]
-        return {"tracks": rows(self.tracks, "track"), "returns": rows(self.returns, "return"), "scenes": [], "truncated": False}
+        listed = rows(self.tracks, "track")
+        if getattr(self, "reports_groups", True):
+            ids = [track["id"] for track in self.tracks]
+            for row, track in zip(listed, self.tracks):
+                row["group_index"] = None if track["group"] is None else ids.index(track["group"])
+        return {"tracks": listed, "returns": rows(self.returns, "return"), "scenes": [], "truncated": False}
 
     def _do_edit_structure(self, params):
+        if params["action"] == "duplicate_track":
+            # As Live does: a group is copied with its tracks, and the copies go after the last of them.
+            source = self._at(params, True)
+            index = self.tracks.index(source)
+            members = [track for track in self.tracks if track["group"] == source["id"]]
+            twin = copy.deepcopy(source)
+            twin.update(id=self._id(), name=params.get("name", source["name"]))
+            copies = [twin]
+            for member in members:
+                inner = copy.deepcopy(member)
+                inner.update(id=self._id(), group=twin["id"])
+                copies.append(inner)
+            end = index + 1 + len(members)
+            self.tracks[end:end] = copies
+            return {"track_index": end, "target_id": twin["id"], "name": twin["name"], "kind": "group", "tracks_inside": len(members)}
         assert params["action"] == "create_track"
+        if "index" in params:
+            # A track created where a track of a group stands joins that group.
+            at = params["index"]
+            assert 0 <= at < len(self.tracks)
+            track = self._track(params["name"], params["kind"])
+            track["group"] = self.tracks[at]["group"]
+            self.tracks.insert(at, track)
+            return {"track_index": at, "track_type": "track", "target_id": track["id"], "name": track["name"],
+                    "group_index": None if track["group"] is None else [t["id"] for t in self.tracks].index(track["group"])}
         if params["kind"] == "return":
             track = self.add_return(params["name"])
             return {"track_index": len(self.returns) - 1, "track_type": "return", "target_id": track["id"], "name": track["name"]}

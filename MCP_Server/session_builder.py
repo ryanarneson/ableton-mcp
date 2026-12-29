@@ -27,7 +27,7 @@ LOUDNESS_TOLERANCE_LU = 0.5
 EXPORTS_NOT_CHECKED = "exports (they are files on disk: run the exports action on the folder they are in)"
 AUTOMATION_BATCH = 8
 AUTOMATION_SAMPLES = 8
-PHASES = ("song", "structure", "devices", "settings", "clips", "locators", "automation")
+PHASES = ("song", "groups", "structure", "devices", "settings", "clips", "locators", "automation")
 CURVES = ("linear", "hold", "sqrt", "squared", "log")
 LFO_SHAPES = ("sine", "triangle")
 LFO_POINTS_PER_CYCLE, LFO_FEWEST_PER_CYCLE, LFO_MAX_POINTS = 16, 8, 512     # 512 is what one automation write takes
@@ -429,7 +429,7 @@ def _check_loudness(check, target, where, tempo, audio_tracks):
 
 
 def _check_track(check, track, where, section, tempo=120.0):
-    allowed = {"tracks": ("name", "kind", "color_index", "volume_db", "panning", "mute", "output", "input", "monitoring", "sends", "devices", "level", "clips"),
+    allowed = {"tracks": ("name", "kind", "color_index", "volume_db", "panning", "mute", "output", "input", "monitoring", "sends", "devices", "level", "clips", "group"),
                "returns": ("name", "color_index", "volume_db", "panning", "mute", "devices", "level"),
                "master": ("volume_db", "panning", "devices", "loudness")}[section]
     required = {"tracks": ("name", "kind"), "returns": ("name",), "master": ()}[section]
@@ -437,8 +437,12 @@ def _check_track(check, track, where, section, tempo=120.0):
         return
     if "name" in track:
         check.text(track["name"], where + ".name")
-    if "kind" in track and track["kind"] not in KINDS:
-        check.bad(where + ".kind", "must be midi or audio")
+    if "kind" in track and track["kind"] not in KINDS + ("group",):
+        check.bad(where + ".kind", "must be midi, audio or group")
+    if track.get("kind") == "group":
+        for key in ("input", "monitoring", "clips"):
+            if key in track:
+                check.bad(where, "a group track has no %s" % key)
     if "color_index" in track and (isinstance(track["color_index"], bool) or not isinstance(track["color_index"], int)
                                    or not 0 <= track["color_index"] <= 69):
         check.bad(where + ".color_index", "must be a whole number from 0 to 69 (Live's palette)")
@@ -638,8 +642,10 @@ def _check_state_table(check, table, tempo, not_regular):
 def parse_spec(data):
     """Check a spec and return it with every optional part filled in. Raises SpecError."""
     check = _Check()
-    if not check.keys(data, "", ("name", "tempo", "tracks", "returns", "master", "locators", "automation", "state_table", "manual", "measure", "exports")):
+    if not check.keys(data, "", ("name", "tempo", "tracks", "returns", "master", "locators", "automation", "state_table", "manual", "measure", "exports", "seed_group")):
         raise SpecError(check.problems)
+    if "seed_group" in data:
+        check.text(data["seed_group"], "seed_group")
     tempo = data.get("tempo")
     if tempo is not None and not check.number(tempo, "tempo", 20, 999):
         tempo = None
@@ -658,6 +664,14 @@ def parse_spec(data):
                     check.bad(where + ".name", "'%s' is used twice; things are found by name, so names must differ" % name)
                 seen.add(name)
         names[section] = seen
+    listed = [track for track in data.get("tracks", []) if isinstance(track, dict)] if isinstance(data.get("tracks", []), list) else []
+    groups = set(track.get("name") for track in listed if track.get("kind") == "group")
+    for index, track in enumerate(data.get("tracks", []) if isinstance(data.get("tracks", []), list) else []):
+        if isinstance(track, dict) and "group" in track and check.text(track["group"], "tracks[%d].group" % index):
+            if track["group"] not in groups:
+                check.bad("tracks[%d].group" % index, "must name a track of this spec whose kind is group")
+            elif track.get("kind") == "group":
+                check.bad("tracks[%d].group" % index, "a group inside a group is not built")
     if "master" in data:
         _check_track(check, data["master"], "master", "master")
         if isinstance(data["master"], dict) and "loudness" in data["master"]:
@@ -712,7 +726,8 @@ def parse_spec(data):
     return {"name": data.get("name"), "tempo": None if tempo is None else float(tempo), "exports": list(data.get("exports", [])),
             "tracks": list(data.get("tracks", [])), "returns": list(data.get("returns", [])), "master": data.get("master"),
             "locators": list(data.get("locators", [])), "automation": list(data.get("automation", [])),
-            "state_table": data.get("state_table"), "manual": list(data.get("manual", [])), "measure": data.get("measure")}
+            "state_table": data.get("state_table"), "manual": list(data.get("manual", [])), "measure": data.get("measure"),
+            "seed_group": data.get("seed_group")}
 
 
 def load_spec(path):
@@ -971,6 +986,30 @@ def _clip_differences(track, where, detail, tempo):
                         reason="notes are not removed from here; change them in Live, or delete the clip and build again")
 
 
+def _uses_groups(spec):
+    return any(track["kind"] == "group" or track.get("group") for track in spec["tracks"])
+
+
+def _group_of(state, row):
+    """The name of the group a track of the set is in, or None."""
+    inside = row.get("group_index")
+    return None if inside is None else state["tracks"][inside]["name"]
+
+
+def _seed_group(spec, state):
+    """The row of the group that new groups are copied from, or the reason there is none."""
+    name = spec.get("seed_group")
+    if not name:
+        return ("Live cannot make a group; give the spec a seed_group, the name of a group in the set (kept in the template, "
+                "holding one track) that each new group is copied from")
+    found = state["rows"]["track"].get(name, [])
+    if not found:
+        return "there is no group named '%s' in the set to copy; make one by hand (select a track, Ctrl+G) and build again" % name
+    if found[0].get("kind") != "group":
+        return "'%s' is not a group, so it cannot be copied into one" % name
+    return found[0]
+
+
 def _problems(spec, state):
     """Reasons this spec cannot be applied to this set, found without writing."""
     problems = []
@@ -978,6 +1017,12 @@ def _problems(spec, state):
         problems.append("the set has more than 128 tracks or returns, which is more than can be checked")
     rows = state["rows"]
     used = [("track", track["name"]) for track in spec["tracks"]] + [("return", track["name"]) for track in spec["returns"]]
+    if _uses_groups(spec):
+        if not all("group_index" in row for row in state["tracks"]):
+            problems.append("the spec has groups, and the Remote Script in Live is older than this server and does not report them; "
+                            "install the current one and restart Live")
+        if spec.get("seed_group"):
+            used.append(("track", spec["seed_group"]))
     for track in spec["tracks"]:
         used += [("track", device["sidechain"]["from"]) for device in track.get("devices", []) if device.get("sidechain")]
         if "output" in track:
@@ -1179,8 +1224,41 @@ def differences(spec, state):
     tempo, automated = spec["tempo"] or state["tempo"], _automated_by_spec(spec, state)
     if spec["tempo"] is not None and abs(state["tempo"] - spec["tempo"]) > 1e-3:
         yield _Diff("song", "song", "tempo", spec["tempo"], state["tempo"], ("set_song_settings", {"tempo": spec["tempo"]}))
+    new_groups, inserted = [], []
+    seed = _seed_group(spec, state) if _uses_groups(spec) else None
     for section, track, where in _wanted_tracks(spec):
         detail = state["detail"].get((section, track["name"]))
+        if detail is None and section == "track" and track["kind"] == "group":
+            if isinstance(seed, str):
+                yield _Diff("groups", where, "exists", True, False, reason=seed)
+            else:
+                # Live puts a copy right after its source, so the copies are made last first to come out in the spec's order.
+                new_groups.append(_Diff("groups", where, "exists", True, False, ("edit_structure", {
+                    "action": "duplicate_track", "track_index": seed["track_index"], "target_id": seed.get("target_id"),
+                    "name": track["name"]}), "made as a copy of the group '%s'" % seed["name"]))
+            continue
+        if detail is None and section == "track" and track.get("group"):
+            group = state["rows"]["track"].get(track["group"], [])
+            if not group:
+                # Made in a later pass of the build, once its group is there.
+                yield _Diff("structure", where, "exists", True, False, None if isinstance(seed, str) else ("after_its_group", {}),
+                            "created in the group '%s'" % track["group"],
+                            reason="its group '%s' is not in the set and cannot be made" % track["group"] if isinstance(seed, str) else None)
+                continue
+            if group[0].get("kind") != "group":
+                yield _Diff("structure", where, "exists", True, False,
+                            reason="'%s' is not a group in the set, so nothing can be made inside it" % track["group"])
+                continue
+            # A track created where a track of a group stands joins the group, so each goes in front of
+            # the group's last track. Every track made earlier in this pass at or before that place moves it by one.
+            last = max([row["track_index"] for row in state["tracks"] if row.get("group_index") == group[0]["track_index"]]
+                       or [group[0]["track_index"]])
+            at = last + sum(1 for earlier in inserted if earlier <= last)
+            inserted.append(last)
+            yield _Diff("structure", where, "exists", True, False,
+                        ("edit_structure", {"action": "create_track", "kind": track["kind"], "name": track["name"], "index": at}),
+                        "created in the group '%s'" % track["group"])
+            continue
         if detail is None:
             kind = "return" if section == "return" else track["kind"]
             yield _Diff("structure", where, "exists", True, False,
@@ -1190,6 +1268,9 @@ def differences(spec, state):
         if section == "track" and row.get("kind") not in (None, track["kind"]):
             yield _Diff("structure", where, "kind", track["kind"], row.get("kind"),
                         reason="Live cannot change a track's kind; rename the existing track and build again")
+        if section == "track" and "group_index" in row and _group_of(state, row) != track.get("group"):
+            yield _Diff("structure", where, "group", track.get("group"), _group_of(state, row),
+                        reason="Live cannot move a track into or out of a group; drag it there by hand, or rename it and build again")
         mine = automated if section == "track" else ()
         for diff in _track_settings(section, track, where, detail, state, mine):
             yield diff
@@ -1235,6 +1316,8 @@ def differences(spec, state):
                         "created at beat %g" % time)
         elif name not in near:
             yield _Diff("locators", where, "name", name, near[0], ("create_locator", {"name": name, "time": time}), "renamed")
+    for diff in reversed(new_groups):
+        yield diff
 
 
 def _lane_label(lane):
@@ -1322,7 +1405,14 @@ def automation_differences(spec, state, live):
 
 def _report(spec, state, found, applied=(), failed=None, skipped=()):
     named = set(track["name"] for track in spec["tracks"])
-    return {"spec": spec["name"], "complete": failed is None and not found,
+    left = []
+    for track in spec["tracks"]:
+        rows = state["rows"]["track"].get(track["name"], []) if track["kind"] == "group" else []
+        if len(rows) == 1 and rows[0].get("kind") == "group":
+            extra = [row["name"] for row in state["tracks"] if row.get("group_index") == rows[0]["track_index"] and row["name"] not in named]
+            if extra:
+                left.append({"group": track["name"], "tracks": extra})
+    return {"spec": spec["name"], "complete": failed is None and not found, "left_in_groups": left,
             "differences": [diff.public() for diff in found], "applied": list(applied), "failed": failed,
             "skipped": list(skipped), "manual": list(spec["manual"]),
             "not_in_spec": [row["name"] for row in state["tracks"] if row["name"] not in named]}
@@ -1904,6 +1994,8 @@ def describe(report):
                                                        " (%s)" % diff["reason"] if diff.get("reason") else ""))
     lines += ["  not checked: %s" % item for item in report["skipped"]]
     lines += ["  by hand: %s" % item for item in report["manual"]]
+    for item in report.get("left_in_groups", []):
+        lines.append("  in the group '%s' but not in the spec (came with the seed; delete by hand): %s" % (item["group"], ", ".join(item["tracks"])))
     if report["not_in_spec"]:
         lines.append("  tracks in Live that the spec does not name (left alone): %s" % ", ".join(report["not_in_spec"]))
     return "\n".join(lines)

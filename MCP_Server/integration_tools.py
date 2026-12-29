@@ -325,7 +325,7 @@ DESCRIPTIONS = {
         "would_overwrite and names what is there. move, a trim of the start and the right half of a split return a "
         "new clip_index and target_id, and indices of later clips on the track can shift, so read the result. "
         "trim and split work on unlooped MIDI clips only; move and delete also work on audio clips."),
-    "edit_structure": "Guarded structural edit, chosen by action. Track actions need track_index and target_id; scene actions need scene_index and scene_id; clip actions need the track fields plus clip_index and clip_id. duplicate_clip also needs destination_index and destination_slot_id for an empty slot. create_track and create_scene append only; create_track with kind return adds a return track (track_type return in the result). Deletion is disabled by default in the safety policy. No arbitrary LOM properties.",
+    "edit_structure": "Guarded structural edit, chosen by action. Track actions need track_index and target_id; scene actions need scene_index and scene_id; clip actions need the track fields plus clip_index and clip_id. duplicate_clip also needs destination_index and destination_slot_id for an empty slot. create_track and create_scene append, unless create_track is given index: the new midi or audio track goes where the track at that index stands, and if that track is inside a group the new one joins the group (Live has no other way into a group; the index just after a group's last track is outside it). get_structure gives each track's kind (midi, audio or group) and group_index. duplicate_track on a group copies it with its tracks (tracks_inside in the result) and takes a name for the copy. create_track with kind return adds a return track (track_type return in the result). Deletion is disabled by default in the safety policy. No arbitrary LOM properties.",
     "get_track_routing": "Read current/available audio or MIDI routing names. Unsupported routes are reported explicitly.",
     "set_track_routing": "Guarded routing edit using exact available names from get_track_routing. monitoring sets the track's monitor switch to in, auto or off. Change a type and its dependent channel in separate calls with a read in between; unsafe compound requests fail before any write.",
     "get_mixer_state": "Read one track/return/master mixer and its target_id. Pan and dB displays are separate; silence is JSON null plus silence=true. A parameter with timeline automation carries automation: playing or overridden; its value is the automated one at the playhead.",
@@ -1219,10 +1219,11 @@ def register_tools(mcp, get_connection):
         kind: Annotated[Optional[Literal["midi", "audio", "return"]], Field(description="create_track only (default midi). return creates a return track.")] = None,
         name: Annotated[Optional[str], Field(description="New name, at most 256 characters. Required for rename_*, optional for create_*.")] = None,
         clip_length: Annotated[Optional[float], Field(description="create_track with kind midi: also create a clip of this many beats in the first slot.")] = None,
+        index: Annotated[Optional[int], Field(description="create_track, midi or audio: the index to create at; omitted, the track goes to the end. At the index of a track inside a group, the new track joins that group.")] = None,
         expected_track_name: ExpectedTrackName = None,
     ) -> str:
         return await send(
-            "edit_structure", action=action, track_index=track_index, target_id=target_id,
+            "edit_structure", index=index, action=action, track_index=track_index, target_id=target_id,
             scene_index=scene_index, scene_id=scene_id, clip_index=clip_index, clip_id=clip_id,
             destination_index=destination_index, destination_slot_id=destination_slot_id,
             kind=kind, name=name, clip_length=clip_length, expected_track_name=expected_track_name)

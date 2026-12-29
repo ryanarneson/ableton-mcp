@@ -16,7 +16,7 @@ A session spec is a JSON file that says what a Live set should contain: tracks, 
 - **Order of work:** tempo, tracks and returns, devices, settings, clips, locators, automation. Each step goes to Live in batches, and each batch is one undo step. After each step the set is read again.
 - **If Live refuses something** the build stops there. The report's `failed` says where and why; `applied` lists what was done before it.
 
-New tracks are added after the existing ones, in the order of the spec. Tracks cannot be moved or grouped through Live's API, so order and groups are not part of a spec.
+New tracks are added after the existing ones, in the order of the spec. Tracks cannot be moved through Live's API, so order is not part of a spec. Groups are, by a detour: see Groups.
 
 ## The report
 
@@ -45,6 +45,7 @@ New tracks are added after the existing ones, in the order of the spec. Tracks c
 | `manual` | list of strings: steps this tool cannot do, repeated in every report |
 | `measure` | the stretch that is played to measure levels: `{"from": time, "seconds": n, "tolerance_db": 0.5}`. Required when a track has a `level` |
 | `exports` | the files the session is exported to and what each must be. See Exports |
+| `seed_group` | the name of a group in the set that new groups are copied from. Needed when a group of the spec is not in the set yet. See Groups |
 
 `note` is allowed in any object and is ignored. Any other unknown field is an error.
 
@@ -57,7 +58,8 @@ New tracks are added after the existing ones, in the order of the spec. Tracks c
 | Field | Value |
 |---|---|
 | `name` | required, unique in the spec |
-| `kind` | required: `midi` or `audio`. A bus is an audio track that other tracks send their output to |
+| `kind` | required: `midi`, `audio` or `group`. A bus is an audio track that other tracks send their output to |
+| `group` | the name of the group track (a track of this spec with kind `group`) this track is in. See Groups |
 | `color_index` | 0 to 69, Live's palette |
 | `volume_db` | fader level in dB, or `"-inf"` |
 | `panning` | -1 (left) to 1 (right) |
@@ -73,6 +75,28 @@ New tracks are added after the existing ones, in the order of the spec. Tracks c
 Return tracks take `name`, `color_index`, `volume_db`, `panning`, `mute` and `devices`. `master` takes `volume_db`, `panning` and `devices`.
 
 A track of the wrong kind that already has the name is reported and left as it is: Live cannot change a track's kind.
+
+### Groups
+
+```json
+"seed_group": "Default Group",
+"tracks": [
+  {"name": "Drones", "kind": "group", "volume_db": -3, "devices": [{"device": "Utility", "name": "Level"}]},
+  {"name": "Drone A", "kind": "audio", "group": "Drones"},
+  {"name": "Drone B", "kind": "midi", "group": "Drones"}
+]
+```
+
+Live has no call that makes a group or moves a track. Two things it does do are enough: duplicating a group copies it with its tracks, and a track created at the place of a track inside a group joins that group. So:
+
+- **Keep one seed group in your template**: a group holding one track (select a track, Ctrl+G). `seed_group` is its name. It is never changed.
+- A group of the spec that is not in the set is made as a copy of the seed and given its name. A group that is already there is used as it is.
+- Each track with `group` is created inside its group, in the spec's order.
+- Every copy brings the seed's own track along, and it stays as the last track of the new group. The report lists these ("in the group ... but not in the spec"); delete them by hand, or leave them. Keep the seed's track empty so the copies cost nothing.
+- A track that exists but sits outside its group, or inside one it should not be in, is reported and left: drag it by hand, or rename it and build again.
+- A group track takes `color_index`, `volume_db`, `panning`, `mute`, `output`, `sends`, `devices` and `level`; it has no `input`, `monitoring` or `clips`. A track made inside a group sends its output to the group, as in Live.
+- A group inside a group is not built.
+- Without a seed in the set, the groups and their tracks are reported with the reason and nothing is made in their place.
 
 **Return names.** Live puts a letter before a return's name: a return named `Hall` shows as `A-Hall`. A spec can use either form anywhere.
 
