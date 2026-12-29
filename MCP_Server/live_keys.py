@@ -698,8 +698,9 @@ def main(argv=None):
     (N is the track's number in Live, counted from 1)."""
     import argparse
     parser = argparse.ArgumentParser(prog="python -m MCP_Server.live_keys", description="Drive Live's own menus on this machine.")
-    parser.add_argument("action", choices=("look", "save", "probe") + FREEZE_ACTIONS)
-    parser.add_argument("track", nargs="?", type=int, help="for freeze, unfreeze and flatten: the track's number, from 1")
+    parser.add_argument("action", choices=("look", "save", "probe", "copy") + FREEZE_ACTIONS)
+    parser.add_argument("track", nargs="?", help="for freeze, unfreeze and flatten: the track's number, from 1; "
+                                                 "for copy: the full path of the new .als (File > Save a Copy)")
     args = parser.parse_args(argv)
     try:
         driver = desktop()
@@ -715,9 +716,14 @@ def main(argv=None):
                 print(line)
         elif args.action == "save":
             print(json.dumps(save(driver)))
+        elif args.action == "copy":
+            if not args.track:
+                raise Refused("give the full path of the new .als")
+            print(json.dumps(save_as(driver, args.track, copy=True)))
         else:
-            if not args.track or args.track < 1:
+            if not (args.track or "").isdigit() or int(args.track) < 1:
                 raise Refused("give the track's number, counted from 1")
+            args.track = int(args.track)
             from .server import get_ableton_connection
             connection = get_ableton_connection()
             print(json.dumps(freeze(driver, lambda command, params=None: connection.send_command(command, params or {}),
