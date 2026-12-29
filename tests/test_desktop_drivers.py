@@ -114,3 +114,12 @@ def test_a_refusal_is_printed_and_exits_1(monkeypatch, capsys):
         raise live_keys.Refused("driving Live's menus is built for Windows and the Mac")
     monkeypatch.setattr(live_keys, "desktop", none)
     assert live_keys.main(["save"]) == 1 and "Windows and the Mac" in capsys.readouterr().out
+
+
+def test_the_mac_scripts_name_no_variable_after_a_property_of_the_process():
+    """Seen on a Mac: inside `tell process`, `set title to ""` tries to set the process's own title and fails (-10006)."""
+    import re
+    from MCP_Server import live_keys
+    words = "title|name|value|position|size|description|role|subrole|focused|enabled|selected|help|visible|class|id|index"
+    for text in [live_keys._MAC_WINDOWS] + list(live_keys._MAC_SCRIPTS.values()):
+        assert re.findall(r"\bset (%s) to\b" % words, text) == []

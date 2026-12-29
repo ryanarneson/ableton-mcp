@@ -477,12 +477,12 @@ on liveWindows()
     if exists process "Live" then
       tell process "Live"
         repeat with w in windows
-          set title to ""
+          set shown to ""
           try
-            set title to (name of w) as text
+            set shown to (name of w) as text
           end try
-          if title is "missing value" then set title to ""
-          set out to out & "W:" & title & linefeed
+          if shown is "missing value" then set shown to ""
+          set out to out & "W:" & shown & linefeed
         end repeat
       end tell
     end if
