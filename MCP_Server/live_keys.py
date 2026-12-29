@@ -482,6 +482,13 @@ on liveWindows()
             set shown to (name of w) as text
           end try
           if shown is "missing value" then set shown to ""
+          -- The main window: its close button says whether the set has unsaved changes. Its title is the bare
+          -- set name, so it is given the form Live's title has on Windows.
+          try
+            set dirty to value of attribute "AXEdited" of (first button of w whose subrole is "AXCloseButton")
+            if dirty is true then set shown to shown & "*"
+            set shown to shown & " - Ableton Live"
+          end try
           set out to out & "W:" & shown & linefeed
         end repeat
       end tell

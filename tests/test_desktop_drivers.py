@@ -123,3 +123,12 @@ def test_the_mac_scripts_name_no_variable_after_a_property_of_the_process():
     words = "title|name|value|position|size|description|role|subrole|focused|enabled|selected|help|visible|class|id|index"
     for text in [live_keys._MAC_WINDOWS] + list(live_keys._MAC_SCRIPTS.values()):
         assert re.findall(r"\bset (%s) to\b" % words, text) == []
+
+
+def test_the_mac_driver_reports_the_main_window_as_the_shared_code_reads_it():
+    """Seen on a Mac: Live's title is the bare set name, and unsaved changes show only as the close button's AXEdited.
+    The script turns that into the 'name* - Ableton Live' form the Windows title has."""
+    from MCP_Server import live_keys
+    assert 'attribute "AXEdited"' in live_keys._MAC_WINDOWS and '" - Ableton Live"' in live_keys._MAC_WINDOWS
+    assert live_keys._set_name("rka-test* - Ableton Live") == ("rka-test", True)
+    assert live_keys._set_name("rka-test - Ableton Live") == ("rka-test", False)
