@@ -1098,10 +1098,17 @@ def _load_plugin(live, fix, uris):
 def _load_one(live, address, uri):
     """Load a browser item onto a track and return the one new device."""
     before = live.send("get_device_chain", dict(address))
-    live.send("load_browser_item", dict(address, item_uri=uri))
+    try:
+        live.send("load_browser_item", dict(address, item_uri=uri))
+    except Exception as error:
+        raise RuntimeError("%s. If the rack is not on the track, Live's browser may hold an out-of-date entry for this file name "
+                           "(seen after a preset was renamed in the browser): restart Live, or give the rack another name" % error)
     after = live.send("get_device_chain", dict(address))
-    known = set(device["target_id"] for device in before.get("devices", []))
+    known = dict((device["target_id"], device.get("name")) for device in before.get("devices", []))
     fresh = [device for device in after.get("devices", []) if device["target_id"] not in known]
+    if not fresh:
+        # An instrument rack that took the place of another answers to the same identity: it is known by its new name.
+        fresh = [device for device in after.get("devices", []) if known.get(device["target_id"]) != device.get("name")]
     if len(fresh) != 1:
         raise RuntimeError("the rack was sent to Live but %d new devices appeared on the track" % len(fresh))
     return fresh[0]

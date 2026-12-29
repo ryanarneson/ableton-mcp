@@ -126,6 +126,33 @@ def test_load_requires_observed_change_and_restores_selection(rs):
     assert view.selected_track is selected and loaded == [item]
 
 
+def test_load_sees_a_rack_that_took_the_place_of_another(rs):
+    """Seen on Live 12.4.1: an instrument rack loaded onto a track that already
+    holds one comes back as the same device object, with the same macro values.
+    Its name, its macros' names or its variations are what changed."""
+    def parameter(name):
+        return types.SimpleNamespace(name=name, value=0.0)
+    rack = types.SimpleNamespace(name='Source', parameters=[parameter('Device On'), parameter('Macro 1')], variation_count=0)
+    track = types.SimpleNamespace(name='T', devices=[rack])
+    view = types.SimpleNamespace(selected_track=None)
+    inst = make_instance(rs)
+    inst._song = types.SimpleNamespace(tracks=[track], view=view)
+    item = types.SimpleNamespace(name='Built', is_loadable=True)
+    inst.application = lambda: types.SimpleNamespace(browser=types.SimpleNamespace(load_item=lambda i: None))
+    inst._find_browser_item_by_uri = lambda *a: item
+    for change in ('name', 'macro', 'variations'):
+        op = inst._load_browser_item(0, 'uri')
+        assert op.poll() is rs._WAIT_FOR_TICK
+        if change == 'name':
+            rack.name = 'Built'
+        elif change == 'macro':
+            rack.parameters[1].name = 'Level'
+        else:
+            rack.variation_count = 7
+        assert op.poll()['settled'], change
+        op.close()
+
+
 def test_transaction_waits_for_async_readback(rs):
     class AsyncValue:
         value = 1.0

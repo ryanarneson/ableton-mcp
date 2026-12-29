@@ -161,3 +161,19 @@ def test_bad_chains_are_refused_with_the_place_named(chains, where):
     with pytest.raises(sb.SpecError) as error:
         sb.parse_spec(spec(dict(RACK, chains=chains)))
     assert where in str(error.value)
+
+
+def test_a_rack_takes_the_place_of_another_instrument_rack_on_the_track(live):
+    """Seen in Live 12.4.1: the new rack is the same device as far as identity goes, so it is known by its name."""
+    live.rack_files["Presets/Instruments/Instrument Rack/Old.adg"] = {"kind": "Instrument", "macros": [], "variations": []}
+    track = live.add_track("Drone")
+    live._do_load_browser_item({"track_index": 0, "item_uri": "rack:Presets/Instruments/Instrument Rack/Old.adg"})
+    report = build(live)
+    assert report["complete"], report
+    assert [device["name"] for device in rack_on(live)] == ["DRN_Tension"]
+
+
+def test_a_rack_live_does_not_load_is_reported_with_the_likely_cause(live):
+    live.fail_on["load_browser_item"] = "Host completion was not observed; outcome unknown; do not automatically retry"
+    report = build(live)
+    assert not report["complete"] and "browser" in report["failed"]["message"] and "restart" in report["failed"]["message"].lower()

@@ -49,7 +49,7 @@ EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.16.1"
+SCRIPT_VERSION = "1.16.2"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -4380,7 +4380,11 @@ class AbletonMCP(ControlSurface):
         if len(before) > 128:
             raise ValueError("Device chain exceeds completion-check bound")
         def fingerprint(devices):
-            return [tuple(float(p.value) for p in list(d.parameters)[:256]) for d in devices]
+            # Names and the variation count as well as values: a rack that takes
+            # the place of another is the same device object, and its macros
+            # can sit where the old ones did.
+            return [(str(d.name), getattr(d, "variation_count", None),
+                     tuple((str(p.name), float(p.value)) for p in list(d.parameters)[:256])) for d in devices]
         old_values = fingerprint(before)
         view = self._song.view
         selected = view.selected_track
