@@ -38,6 +38,8 @@ class Desktop:
             self.windows.append("Save Live Set As:")
         elif label == "Save a Copy..." and self.opens_save:
             self.windows.append("Save a Copy:")
+        elif label == "Open Live Set..." and self.opens_save:
+            self.windows.append("Open Document:")
         return self.look()
 
     def press(self, key, expect):
@@ -58,6 +60,8 @@ class Desktop:
         self.saved_as.append(path)
         if self.asks_overwrite:
             self.windows.append("Confirm Save As")
+        elif "Open" in top:
+            self.windows = [path.rsplit("\\", 1)[1][:-4] + " - Ableton Live 12 Suite"]
         elif "Audio" in top:
             self.files[path] = 1000
             self.windows = [self.windows[0], "Export Audio..."]
@@ -337,3 +341,33 @@ def test_a_question_from_live_about_the_set_is_left_for_the_user():
     desktop.asks_overwrite = True
     with pytest.raises(live_keys.Refused, match="Confirm Save As"):
         save_as(desktop)
+
+
+# ── opening a set ────────────────────────────────────────────────────────────
+
+def open_set(desktop, path=SET):
+    return live_keys.open_set(desktop, path, sleep=lambda seconds: None, exists=lambda found: found in desktop.files)
+
+
+def test_a_set_is_opened_by_naming_it_in_lives_open_dialog():
+    desktop = Desktop("Threshold - Ableton Live 12 Suite")
+    desktop.files[SET] = 5
+    assert open_set(desktop) == {"opened": True, "set": "Threshold v2", "file": SET, "was": "Threshold"}
+    assert desktop.sent == ["File > Open Live Set..."] and desktop.saved_as == [SET]
+
+
+def test_a_set_with_unsaved_changes_is_not_left_behind():
+    desktop = Desktop()
+    desktop.files[SET] = 5
+    with pytest.raises(live_keys.Refused, match="unsaved changes"):
+        open_set(desktop)
+    assert desktop.sent == []
+
+
+def test_a_set_that_is_not_there_is_not_opened():
+    desktop = Desktop("Threshold - Ableton Live 12 Suite")
+    with pytest.raises(live_keys.Refused, match="no such set"):
+        open_set(desktop)
+    with pytest.raises(live_keys.Refused, match=".als"):
+        open_set(desktop, "C:\\Music\\x.wav")
+    assert desktop.sent == []

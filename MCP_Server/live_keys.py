@@ -138,6 +138,33 @@ def save_as(desktop, path, copy=False, sleep=time.sleep, exists=None, folder_exi
     raise Refused("the set did not appear at %s" % landing)
 
 
+def open_set(desktop, path, sleep=time.sleep, exists=None, tries=240):
+    """Open the set at `path` (File > Open Live Set). Refused while the open set has unsaved changes, because
+    Live would ask what to do with them: save first. A set full of plugins can take a minute or two to open."""
+    exists = exists or (lambda found: os.path.exists(_local(found)))
+    parts = _split(path)
+    if parts is None or not parts[1].lower().endswith(".als"):
+        raise Refused("the set must be given as a full path on the Live machine ending in .als")
+    if not exists(path):
+        raise Refused("there is no such set: %s" % path)
+    was, unsaved = _set_name(_main_alone(desktop.look()))
+    if unsaved:
+        raise Refused("the open set, '%s', has unsaved changes; save it first (Live would ask what to do with them)" % was)
+    dialog, name = "Open Document", parts[1][:-4]
+    if _wait_for(desktop, dialog, desktop.menu("File", "Open Live Set..."), sleep) is None:
+        raise Refused("the open dialog did not show; nothing more was done")
+    state = desktop.save_as(path, dialog)               # the same standard dialog: a file name and its default button
+    for _ in range(tries):
+        top = _top(state)
+        if len(state["windows"]) == 1 and _set_name(top)[0] == name:
+            return {"opened": True, "set": name, "file": path, "was": was}
+        if len(state["windows"]) > 1 and dialog not in top and top != MESSAGE_BOX and not top.startswith(name):
+            raise Refused("Live is showing %s instead of the set; it is left for you to answer" % _named(top))
+        sleep(LOOK_EVERY_S)
+        state = desktop.look()
+    raise Refused("Live did not show '%s' as the open set in time (it shows: %s)" % (name, ", ".join(state["windows"]) or "nothing"))
+
+
 FREEZE_ACTIONS = ("freeze", "unfreeze", "flatten")
 
 
@@ -359,14 +386,14 @@ public class LiveWindows {
     PostMessage(w, 0x0100, (IntPtr)key, (IntPtr)1); PostMessage(w, 0x0101, (IntPtr)key, unchecked((IntPtr)(long)0xC0000001));
     return ""; }
   // The standard file dialog of this process whose title holds `title`. Its file name box is the one visible
-  // Edit with id 1001 inside a ComboBox.
+  // Edit inside a ComboBox with id 1001 (a save dialog) or 1148 (an open dialog).
   public static string SaveAs(uint pid, string title, string path) {
     IntPtr dialog = IntPtr.Zero;
     EnumWindows((h, l) => { uint p; GetWindowThreadProcessId(h, out p);
       if (p == pid && IsWindowVisible(h) && Class(h) == "#32770" && Title(h).Contains(title)) { dialog = h; return false; } return true; }, IntPtr.Zero);
     if (dialog == IntPtr.Zero) return "the save dialog was not found";
     var boxes = new List<IntPtr>();
-    EnumChildWindows(dialog, (k, m) => { if (Class(k) == "Edit" && GetDlgCtrlID(k) == 1001 && IsWindowVisible(k) && Class(GetParent(k)) == "ComboBox") { boxes.Add(k); } return true; }, IntPtr.Zero);
+    EnumChildWindows(dialog, (k, m) => { if (Class(k) == "Edit" && (GetDlgCtrlID(k) == 1001 || GetDlgCtrlID(k) == 1148) && IsWindowVisible(k) && Class(GetParent(k)) == "ComboBox") { boxes.Add(k); } return true; }, IntPtr.Zero);
     if (boxes.Count != 1) return "the save dialog has no file name box where one is expected";
     IntPtr box = boxes[0];
     SendMessage(box, 0x000C, IntPtr.Zero, path);                       // WM_SETTEXT

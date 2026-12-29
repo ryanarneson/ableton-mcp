@@ -669,7 +669,7 @@ def _check_state_table(check, table, tempo, not_regular):
 def parse_spec(data):
     """Check a spec and return it with every optional part filled in. Raises SpecError."""
     check = _Check()
-    if not check.keys(data, "", ("name", "tempo", "tracks", "returns", "master", "locators", "automation", "state_table", "manual", "measure", "exports", "seed_group")):
+    if not check.keys(data, "", ("name", "tempo", "tracks", "returns", "master", "locators", "automation", "state_table", "manual", "measure", "exports", "seed_group", "set_file")):
         raise SpecError(check.problems)
     if "seed_group" in data:
         check.text(data["seed_group"], "seed_group")
@@ -754,9 +754,20 @@ def parse_spec(data):
                 export_checks.expectations(export["expect"])
             except ValueError as error:
                 check.bad(where + ".expect", str(error))
+    if "set_file" in data:
+        # What only the set file can hold; applied to a copy of a saved set by the patch action (MCP_Server/set_file.py).
+        section = data["set_file"]
+        kinds = ("automation", "sends", "follow_actions", "fades")
+        if not isinstance(section, dict) or not section or set(section) - set(kinds):
+            check.bad("set_file", "must hold one or more of: " + ", ".join(kinds))
+        else:
+            for kind, entries in section.items():
+                if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
+                    check.bad("set_file." + kind, "must be a list of objects")
     if check.problems:
         raise SpecError(check.problems)
     return {"name": data.get("name"), "tempo": None if tempo is None else float(tempo), "exports": list(data.get("exports", [])),
+            "set_file": data.get("set_file"),
             "tracks": list(data.get("tracks", [])), "returns": list(data.get("returns", [])), "master": data.get("master"),
             "locators": list(data.get("locators", [])), "automation": list(data.get("automation", [])),
             "state_table": data.get("state_table"), "manual": list(data.get("manual", [])), "measure": data.get("measure"),
@@ -2141,7 +2152,7 @@ def describe(report):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Build the open Live set from a session spec, or audit it against one.")
-    parser.add_argument("action", choices=("audit", "build", "check", "levels", "loudness", "exports", "export"),
+    parser.add_argument("action", choices=("audit", "build", "check", "levels", "loudness", "exports", "export", "patch"),
                         help="audit: compare, change nothing. build: write what differs. check: only check the spec file. "
                              "levels: play the spec's measure window and compare each track's peak with its target. "
                              "loudness: record the master's loudness window and compare it with the target. "
@@ -2152,6 +2163,8 @@ def main(argv=None):
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
     parser.add_argument("--set", action="store_true", help="with levels: turn each track's gain device to reach its target; "
                         "with loudness: turn the master's gain device")
+    parser.add_argument("--from", dest="source", help="with patch: the saved set (.als) to read; it is not changed")
+    parser.add_argument("--to", dest="target", help="with patch: the new set (.als) to write")
     parser.add_argument("--folder", help="with exports and export: the folder the exported files are in or go to (default: the spec's own folder)")
     options = parser.parse_args(argv)
     if options.set and options.action not in ("levels", "loudness"):
@@ -2162,6 +2175,23 @@ def main(argv=None):
         spec = load_spec(options.spec)
         if options.action == "check":
             print("The spec is well formed.")
+            return 0
+        if options.action == "patch":
+            from . import set_file
+            if not options.source or not options.target:
+                print("patch needs --from and --to: the saved set to read and the new set to write")
+                return 2
+            if not spec.get("set_file"):
+                print("The spec has no set_file section, so there is nothing to patch.")
+                return 2
+            try:
+                done = set_file.patch_file(options.source, options.target, spec["set_file"])
+            except ValueError as error:
+                print("Not written: %s" % error)
+                return 2
+            print(json.dumps(done, indent=2) if options.json else "\n".join(
+                ["%s: wrote %s" % (spec["name"], done["written"])] + ["  " + line for line in done["changes"]]
+                + ["Open it in Live (File > Open Live Set). The set it was made from is unchanged."]))
             return 0
         import os
         if options.action == "exports":

@@ -49,7 +49,7 @@ ExpectedClass = Annotated[Optional[str], Field(description="Optional extra check
 # Tools that are carried out by this server through many script commands,
 # rather than being one script command of the same name.
 SERVER_SIDE_TOOLS = frozenset(("audit_session", "build_session", "measure_levels", "stage_levels", "stage_loudness",
-                              "save_set", "export_audio", "export_session", "freeze_track",
+                              "save_set", "export_audio", "export_session", "freeze_track", "set_file", "open_set",
                               "measure_audio_file", "check_audio_file", "compare_audio_files", "check_exports", "capture_audio",
                               "prepare_audio_file", "check_file_names", "licence_log", "vital_patch"))
 
@@ -302,6 +302,27 @@ DESCRIPTIONS = {
         "is. Live puts a set saved outside a project folder into a new '<name> Project' folder there; file in the result "
         "says where it went. Refuses any moment when Live shows a window besides its main one. Returns saved and the "
         "set's name; unchanged when there was nothing to save."),
+    "open_set": (
+        "Open a Live set from its file (File > Open Live Set). " + KEYS_NOTE + " path is the full path of the .als on the "
+        "Live machine. Refused while the open set has unsaved changes, because Live would ask what to do with them: "
+        "save it first (save_set). Returns the set now open and the one that was. The Remote Script answers for the "
+        "newly opened set from then on; track indexes and identity tokens of the old set no longer hold."),
+    "set_file": (
+        "Read a saved Live set file, or write a patched copy of it, for the things Live's scripting interface has no "
+        "place for: automation on return tracks and the master, a send's pre/post switch, a clip's Follow Action, an "
+        "Arrangement audio clip's fades. Works on files only and never talks to Live: source is a saved .als the "
+        "server can read and is never changed; with action patch a new file target is written (never over a file) "
+        "and must then be opened in Live (open_set, or by hand). So the usual order is save_set with copy, set_file "
+        "patch, open_set. action read lists tracks (returns and master included) with their devices, the "
+        "parameters of each that can be automated under the names the file uses (Utility's gain is Gain), clips and "
+        "pre/post sends. changes is {automation: [{track, parameter, points: [{time (beats), value}]}], sends: "
+        "[{return, pre}], follow_actions: [{track, clip, after (beats), a, b, chance_a, chance_b}], fades: [{track, "
+        "clip, in, out (beats)}]}. track is a name, or master. parameter is volume, panning, {send: return name} or "
+        "{device, parameter}. Volume and send values are dB (-inf for off); a switch takes true or false; any other "
+        "value is in the file's own units, which read lists the limits of in its refusals (Utility's Gain is a "
+        "factor: 0.5 is -6 dB). A lane already there is replaced. Lines between points are straight in the file's "
+        "units, so a long dB fade bends: give points in between. Follow actions: stop, again, previous, next, "
+        "first, last, any, other. The format is unpublished and was read from sets saved by Live 12.4.1."),
     "freeze_track": (
         "Freeze, unfreeze or flatten a track (Live has no call for it). " + KEYS_NOTE + " action freeze and unfreeze choose "
         "Edit > Freeze Track; flatten chooses Edit > Bounce Track in Place (Live 12.2 and later), which renders the track "
@@ -945,6 +966,31 @@ def register_tools(mcp, get_connection):
         if path is None:
             return await with_keys(lambda live_keys, desktop: live_keys.save(desktop))
         return await with_keys(lambda live_keys, desktop: live_keys.save_as(desktop, path, copy=bool(copy)))
+
+    @tool
+    async def open_set(
+        path: Annotated[str, Field(description="The set to open, as a full path on the Live machine ending in .als.")],
+    ) -> str:
+        return await with_keys(lambda live_keys, desktop: live_keys.open_set(desktop, path))
+
+    @tool
+    async def set_file(
+        action: Annotated[Literal["read", "patch"], Field(description="read lists what the set file holds; patch writes a changed copy.")],
+        source: Annotated[str, Field(description="A saved Live set (.als) this server can read. It is never changed.")],
+        target: Annotated[Optional[str], Field(description="With patch: the new .als to write. Never an existing file.")] = None,
+        changes: Annotated[Optional[dict[str, Any]], Field(description="With patch: {automation, sends, follow_actions, fades}, as the tool's description lays out.")] = None,
+    ) -> str:
+        from . import set_file as files
+        def work():
+            if action == "read":
+                return files.describe(files.read_file(server_path(source)))
+            if target is None or changes is None:
+                raise ValueError("patch needs target and changes")
+            return files.patch_file(server_path(source), server_path(target), changes)
+        try:
+            return json.dumps(await asyncio.to_thread(work), allow_nan=False)
+        except ValueError as error:
+            raise ToolError(str(error) + ". Nothing was written.") from None
 
     @tool
     async def freeze_track(

@@ -176,6 +176,37 @@ Notes:
 - The mappings and variation values of a rack already on the track are not compared with the spec.
 - A rack holding large plugins can take most of a minute to load.
 
+## What only the set file can hold
+
+Four things have no place in Live's scripting interface, and so cannot be written into the open set: automation on return tracks and the master (they have no clips to carry it), a send's pre/post switch, a clip's Follow Action, and an Arrangement audio clip's fades. All four are plain entries in the set file. The spec lists them under `set_file`, and the `patch` action writes them into a **copy** of a saved set, which you then open:
+
+```
+ableton-mcp-session patch spec.json --from "C:\\Music\\Threshold\\Threshold.als" --to "C:\\Music\\Threshold\\Threshold v2.als"
+```
+
+```json
+"set_file": {
+  "automation": [
+    {"track": "A-Reverb", "parameter": "volume", "points": [{"time": 0, "value": -24}, {"time": 64, "value": -6}]},
+    {"track": "A-Reverb", "parameter": {"send": "B-Delay"}, "points": [{"time": 0, "value": "-inf"}, {"time": 128, "value": -10}]},
+    {"track": "master", "parameter": {"device": "Level", "parameter": "Gain"}, "points": [{"time": 0, "value": 0.25}, {"time": 32, "value": 0.7}]}],
+  "sends": [{"return": "B-Delay", "pre": true}],
+  "follow_actions": [{"track": "Texture", "clip": "Rain", "after": 16, "a": "other", "b": "again", "chance_a": 70, "chance_b": 30}],
+  "fades": [{"track": "Field", "clip": "Wind", "in": 2, "out": 8}]
+}
+```
+
+- The set that is read is never changed, and a file that exists is never written over. Save the open set first (or a copy: `save_set` with `copy`), patch that file, and open the result (`open_set`, or File > Open Live Set).
+- `track` is a track's name as Live shows it (`A-Reverb` for a return), or `master`. Regular tracks can be automated this way too.
+- `parameter` is `volume`, `panning`, `{"send": return name}` or `{"device": name, "parameter": name}`. `time` is in beats.
+- Volume and send values are in dB (`"-inf"` for off, +6 at most for a volume). A switch takes `true` or `false`.
+- Any other value is in **the file's own units, under the file's own names**, which are not always what Live shows: Utility's gain is `Gain` and is a factor (0.5 is -6 dB), where Live's device and the `parameters` of a spec say `Output` in dB. The `set_file` tool with action `read` lists every device's parameter names; a value out of range is refused with the range.
+- A lane that is already there is replaced. Between two points the line is straight in the file's units, so a long fade in dB bends (halfway from -24 to -6 dB reads -14 dB): give points in between where it matters.
+- A device is found by the name you gave it, a plugin by its own name; devices inside racks are not reached (a rack's macros are, by their names).
+- `follow_actions`: `after` is in beats; `a` and `b` are `stop`, `again`, `previous`, `next`, `first`, `last`, `any` or `other`, with chances from 0 to 100. Every clip of that name on the track gets it.
+- `fades`: for audio clips in the Arrangement, lengths in beats, together no longer than the clip.
+- The format is not published. It was read from sets saved by Live 12.4.1, only lines of these kinds are changed and every other byte is kept. Tried in Live: return volume, a return's send and a master device's parameter play back as written, and a pre-fader send and fades load. Follow Actions and the fade lengths have not been checked on screen yet.
+
 ## Devices that play a file
 
 Convolution Reverb Pro (its impulse response) and Granulator III (its sample) are Max for Live devices, and Live's scripting interface cannot hand them a file. A preset can: the device's preset file names the file in a slot. So the device is saved once by hand, and the builder writes a copy of that preset with the spec's file in the slot and loads it.
@@ -260,7 +291,7 @@ A lane can give an `lfo` instead of `points`. The wave is worked out here and wr
 
 Things to know, all found on Live 12.4.1:
 
-- Only regular tracks can be automated. Return and master tracks cannot.
+- Only regular tracks can be automated in the open set. Return and master tracks are automated by patching the set file: see "What only the set file can hold".
 - The track needs one empty Session slot while the automation is written.
 - **The automation stops just short of its last point.** From there on the parameter reads as it did before. To keep a value, end the lane with a second point of that value at the time it should be held to. State tables do this for you.
 - Automation cannot be removed or listed through Live's API. It is checked by reading the parameter at a few of the spec's times, which moves the playhead and puts it back.
