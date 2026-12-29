@@ -17,6 +17,7 @@ The Mac driver is written from Apple's documented interfaces and has not been
 run against Live yet.
 """
 import base64
+import glob
 import json
 import math
 import os
@@ -251,7 +252,7 @@ def _top(state):
 
 
 def export(desktop, send, path, start, length, sleep=time.sleep, exists=None, size=None, folder_exists=None, timeout_s=None,
-           clock=time.monotonic):
+           clock=time.monotonic, written=None):
     """Export `length` beats from beat `start` of the Arrangement to the new file `path`.
 
     The stretch is marked with the loop brace (put back afterwards), selected
@@ -263,6 +264,9 @@ def export(desktop, send, path, start, length, sleep=time.sleep, exists=None, si
     exists = exists or (lambda found: os.path.exists(_local(found)))
     size = size or (lambda found: os.path.getsize(_local(found)))
     folder_exists = folder_exists or (lambda found: os.path.isdir(_local(found)))
+    # What Live wrote when the dialog's File Type is not WAV: the name with that type's ending after it.
+    written = written or (lambda found: [found + other[len(_local(found)):] for other in sorted(glob.glob(glob.escape(_local(found)) + ".*"))
+                                         if not other.lower().endswith(".asd")])
     parts = _split(path)
     if parts is None:
         raise Refused("the file must be given as a full path on the Live machine, such as C:\\Music\\Out\\T1.wav")
@@ -303,6 +307,9 @@ def export(desktop, send, path, start, length, sleep=time.sleep, exists=None, si
             top = _top(state)
             if len(state["windows"]) == 1 and exists(path):
                 return {"exported": True, "file": path, "bytes": size(path), "from_beat": float(start), "length_beats": float(length)}
+            if len(state["windows"]) == 1 and written(path):
+                raise Refused("Live wrote %s, not a WAV: the export dialog's File Type is set to something else. Choose WAV there "
+                              "once by hand (Live remembers it); the file is left where it is" % written(path)[0])
             if len(state["windows"]) > 1 and not any(known in top for known in (PROGRESS, EXPORT_DIALOG, SAVE_DIALOG)):
                 raise Refused("Live is showing %s instead of exporting; it is left for you to answer" % _named(top))
             if clock() - began >= allowed:

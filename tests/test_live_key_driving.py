@@ -15,7 +15,7 @@ class Desktop:
         self.reachable = True               # can Live's menus be reached at all
         self.sent, self.files, self.saved_as = [], {}, []
         self.opens_export, self.opens_save, self.asks_overwrite, self.render_looks = True, True, False, 2
-        self.saves, self.project_folders = True, set()
+        self.saves, self.project_folders, self.file_type = True, set(), ""
 
     def look(self):
         if len(self.windows) > 1 and self.windows[-1] == "Export Audio...":
@@ -63,7 +63,7 @@ class Desktop:
         elif "Open" in top:
             self.windows = [path.rsplit("\\", 1)[1][:-4] + " - Ableton Live 12 Suite"]
         elif "Audio" in top:
-            self.files[path] = 1000
+            self.files[path + self.file_type] = 1000     # the export dialog's File Type decides the ending
             self.windows = [self.windows[0], "Export Audio..."]
         else:
             # Live puts a set saved outside a project into a new "<name> Project" folder.
@@ -242,6 +242,18 @@ def test_an_export_that_never_finishes_is_said(rig):
     desktop.render_looks = 10 ** 9
     with pytest.raises(live_keys.Refused, match="still exporting"):
         export(desktop, live, timeout_s=3)
+
+
+def test_an_export_live_wrote_as_another_file_type_is_said_at_once_with_the_file_it_wrote(rig):
+    """Seen on a Mac: with the export dialog's File Type on AIFF, Live wrote the name with .aif after it and the driver waited out its time."""
+    desktop, live = rig
+    desktop.file_type = ".aif"
+    clock = Clock()
+    with pytest.raises(live_keys.Refused, match=r"T1_OUT\.wav\.aif.*File Type"):
+        live_keys.export(desktop, live, PATH, 24.0, 96.0, sleep=lambda seconds: None, exists=lambda found: found in desktop.files,
+                         folder_exists=lambda folder: True, clock=clock,
+                         written=lambda path: [found for found in desktop.files if found.startswith(path + ".")])
+    assert clock.now < 30
 
 
 def test_when_live_cannot_be_reached_nothing_is_chosen_and_the_loop_goes_back(rig):
