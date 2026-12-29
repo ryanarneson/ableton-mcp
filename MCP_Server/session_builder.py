@@ -205,10 +205,38 @@ def _saved_rack(path):
 
 def _check_rack(check, device, where):
     """A rack built from one the user saved: {rack, name, macros, variations, parameters}."""
-    if not check.keys(device, where, ("rack", "name", "macros", "variations", "parameters", "chains", "plugins"), ("rack", "name")):
+    if not check.keys(device, where, ("rack", "name", "macros", "variations", "parameters", "chains", "plugins", "modulators"), ("rack", "name")):
         return
-    if "macros" not in device and "plugins" not in device:
-        check.bad(where, "needs macros, plugins or both: a rack is built to map its macros or to carry a plugin's patch")
+    if "macros" not in device and "plugins" not in device and "modulators" not in device:
+        check.bad(where, "needs macros, plugins or modulators: a rack is built to map its macros, to carry a plugin's patch "
+                         "or to point an LFO inside it")
+    if "modulators" in device and isinstance(device["modulators"], list) and not device["modulators"]:
+        check.bad(where + ".modulators", "must list at least one modulator")
+    is_path = lambda path: isinstance(path, list) and path and all(isinstance(n, int) and not isinstance(n, bool) and n >= 0 for n in path)
+    moved = []
+    for number, item in check.items(device.get("modulators", []), where + ".modulators"):
+        place = "%s.modulators[%d]" % (where, number)
+        if not check.keys(item, place, ("path", "target", "mode", "min", "max"), ("path", "target")):
+            continue
+        if not is_path(item["path"]):
+            check.bad(place + ".path", "must be the LFO's place in the rack as [chain, device]")
+        elif item["path"] in moved:
+            check.bad(place + ".path", "names an LFO twice; one LFO moves one parameter here")
+        moved.append(item["path"])
+        target = item["target"]
+        if not isinstance(target, dict) or set(target) != {"path", "parameter"} or not is_path(target["path"]) \
+                or not isinstance(target["parameter"], str):
+            check.bad(place + ".target", "must be {path, parameter}: the device's place as [chain, device] and the parameter's name "
+                                         "as rack_preset read lists it")
+        if item.get("mode", "modulate") not in ("modulate", "remote"):
+            check.bad(place + ".mode", "must be modulate or remote")
+        if ("min" in item) != ("max" in item):
+            check.bad(place, "needs both min and max, or neither")
+        elif "min" in item:
+            if not all(isinstance(item[key], (int, float)) and not isinstance(item[key], bool) and 0 <= item[key] <= 100 for key in ("min", "max")):
+                check.bad(place, "min and max must be numbers from 0 to 100 (percent of the parameter's range)")
+            elif not item["min"] < item["max"]:
+                check.bad(place + ".min", "must be below max")
     paths = []
     for number, item in check.items(device.get("plugins", []), where + ".plugins"):
         place = "%s.plugins[%d]" % (where, number)
@@ -304,14 +332,41 @@ def _check_rack(check, device, where):
             check.level(value, "%s.parameters.%s" % (where, key))
 
 
+def _check_preset(check, device, where):
+    """A Max for Live device loaded from a preset the user saved, with audio files in its slots: {preset, name, files, parameters}."""
+    if not check.keys(device, where, ("preset", "name", "files", "parameters"), ("preset", "name", "files")):
+        return
+    source = device.get("preset")
+    if check.text(source, where + ".preset") and not (re.fullmatch(r"Presets/.+\.adv", source) and ".." not in source.split("/")
+                                                      and ":" not in source and "\\" not in source):
+        check.bad(where + ".preset", "must be a device preset saved in Live's User Library, as Presets/.../name.adv")
+    name = device.get("name")
+    if check.text(name, where + ".name") and (not _FILE_NAME.fullmatch(name) or name.strip(" .") != name):
+        check.bad(where + ".name", "is also the new preset's file name: 1 to 120 characters, none of \\ / : * ? \" < > |")
+    files = device.get("files")
+    if not isinstance(files, dict) or not files:
+        check.bad(where + ".files", "must give at least one slot its file: {\"Drop A\": \"C:\\\\...\\\\IR.wav\"}")
+    else:
+        for slot, path in files.items():
+            if not isinstance(path, str) or not path.strip():
+                check.bad("%s.files.%s" % (where, slot), "must be a path: inside the User Library (Samples/...) or a full path on the Live machine")
+    if not isinstance(device.get("parameters", {}), dict):
+        check.bad(where + ".parameters", "must be an object of name: value")
+    else:
+        for key, value in device.get("parameters", {}).items():
+            check.level(value, "%s.parameters.%s" % (where, key))
+
+
 def _check_device(check, device, where):
     if isinstance(device, dict) and "rack" in device and "device" not in device and "plugin" not in device:
         return _check_rack(check, device, where)
+    if isinstance(device, dict) and "preset" in device and "device" not in device and "plugin" not in device:
+        return _check_preset(check, device, where)
     if not check.keys(device, where, ("device", "plugin", "name", "parameters", "properties", "sidechain")):
         return
     if ("device" in device) == ("plugin" in device):
         check.bad(where, "needs exactly one of device (one of Live's own, by name), plugin (a third-party plugin, by name) "
-                  "or rack (a rack saved in the User Library)")
+                  "or rack (a rack saved in the User Library), or preset (a saved device preset given its audio files)")
     for key in ("device", "plugin", "name"):
         if key in device:
             check.text(device[key], "%s.%s" % (where, key))
@@ -642,7 +697,7 @@ def _check_state_table(check, table, tempo, not_regular):
 def parse_spec(data):
     """Check a spec and return it with every optional part filled in. Raises SpecError."""
     check = _Check()
-    if not check.keys(data, "", ("name", "tempo", "tracks", "returns", "master", "locators", "automation", "state_table", "manual", "measure", "exports", "seed_group")):
+    if not check.keys(data, "", ("name", "tempo", "tracks", "returns", "master", "locators", "automation", "state_table", "manual", "measure", "exports", "seed_group", "set_file")):
         raise SpecError(check.problems)
     if "seed_group" in data:
         check.text(data["seed_group"], "seed_group")
@@ -727,9 +782,20 @@ def parse_spec(data):
                 export_checks.expectations(export["expect"])
             except ValueError as error:
                 check.bad(where + ".expect", str(error))
+    if "set_file" in data:
+        # What only the set file can hold; applied to a copy of a saved set by the patch action (MCP_Server/set_file.py).
+        section = data["set_file"]
+        kinds = ("automation", "sends", "follow_actions", "fades")
+        if not isinstance(section, dict) or not section or set(section) - set(kinds):
+            check.bad("set_file", "must hold one or more of: " + ", ".join(kinds))
+        else:
+            for kind, entries in section.items():
+                if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
+                    check.bad("set_file." + kind, "must be a list of objects")
     if check.problems:
         raise SpecError(check.problems)
     return {"name": data.get("name"), "tempo": None if tempo is None else float(tempo), "exports": list(data.get("exports", [])),
+            "set_file": data.get("set_file"),
             "tracks": list(data.get("tracks", [])), "returns": list(data.get("returns", [])), "master": data.get("master"),
             "locators": list(data.get("locators", [])), "automation": list(data.get("automation", [])),
             "state_table": data.get("state_table"), "manual": list(data.get("manual", [])), "measure": data.get("measure"),
@@ -929,6 +995,8 @@ def read_state(spec, live):
             where = dict(_address(detail["row"]), device_path=chain[position]["device_path"])
             if device.get("properties") or device.get("variations"):
                 extra.append((detail["properties"], index, ("get_device_properties", where)))
+            if "rack" in device:
+                extra.append((detail.setdefault("built", {}), index, ("rack_preset", {"action": "read", "source": _built_preset(device)})))
             if device.get("sidechain"):
                 extra.append((detail["sidechain"], index, ("get_device_routing", where)))
     for (holder, index, _), answer in zip(extra, live.read([read for _, _, read in extra])):
@@ -958,7 +1026,8 @@ def _read_clips(spec, state, live):
 
 def _clip_differences(track, where, detail, tempo):
     listed = detail.get("clips") or {}
-    target = dict(_address(detail["row"]), target_id=detail["row"].get("target_id"))
+    # Arrangement clips live on regular tracks only; the clip command takes no track_type.
+    target = {"track_index": detail["row"]["track_index"], "target_id": detail["row"].get("target_id")}
     for want in _clips_wanted(track, tempo):
         label = "%s / clip '%s'" % (where, want["name"])
         if "error" in listed:
@@ -1293,6 +1362,9 @@ def differences(spec, state):
                 if "rack" in device:
                     yield _Diff("devices", label, "exists", True, False, ("load_rack", dict(target, rack=device)),
                                 "built from the saved rack and loaded")
+                elif "preset" in device:
+                    yield _Diff("devices", label, "exists", True, False, ("load_preset", dict(target, preset=device)),
+                                "written from the saved preset and loaded")
                 elif "plugin" in device:
                     yield _Diff("devices", label, "exists", True, False, ("load_plugin", dict(target, plugin=kind, name=name)), "loaded")
                 else:
@@ -1304,6 +1376,25 @@ def differences(spec, state):
                                              device_id=_From(1, "target_id")))], "inserted")
                 continue
             placed.append(position)
+            if "rack" in device:
+                # Live cannot be asked what a macro is mapped to. The preset the builder wrote says what it was built from.
+                stamp = (detail.get("built", {}).get(index) or {}).get("stamp")
+                if stamp and stamp != _rack_stamp(device):
+                    if chain[position].get("class_name") == "InstrumentGroupDevice":
+                        yield _Diff("devices", label, "definition", "as the spec gives it", "as an earlier spec gave it",
+                                    ("load_rack", dict(target, rack=device, replaces={"device_path": chain[position]["device_path"],
+                                                                         "target_id": chain[position].get("target_id")})),
+                                    "rebuilt from the saved rack and loaded in its place")
+                        continue                    # its settings are read again once it is rebuilt
+                    yield _Diff("devices", label, "definition", "as the spec gives it", "as an earlier spec gave it",
+                                reason="the spec's rack has changed since this one was built, and loading it again would put a "
+                                       "second rack on the track: delete the rack in Live and build again")
+                held = [parameter.get("name") for parameter in chain[position].get("parameters", [])]
+                for macro in device.get("macros", []):
+                    if macro["name"] not in held:
+                        yield _Diff("settings", label, "macro", macro["name"], None,
+                                    reason="the rack on the track has no macro of that name: it was changed in Live or built from "
+                                           "another definition. Delete the rack and build again")
             on_device = set(key[2:] for key in mine if len(key) == 4 and key[:2] == (track["name"], "device"))
             for diff in _device_settings(device, label, chain[position], detail["properties"].get(index),
                                          detail["sidechain"].get(index), target, on_device):
@@ -1481,6 +1572,19 @@ def _load_plugin(live, fix, uris):
         raise RuntimeError("the plugin was sent to Live but %d new devices appeared on the track" % len(fresh))
 
 
+def _rack_stamp(rack):
+    """A mark of the definition a rack's preset is written from, kept in the preset's info text: a later run
+    knows by it whether the spec's rack has changed since, which Live itself cannot be asked."""
+    import hashlib
+    parts = dict((key, rack[key]) for key in ("rack", "macros", "variations", "chains", "plugins", "modulators") if rack.get(key))
+    return "ableton-mcp " + hashlib.sha1(json.dumps(parts, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+
+def _built_preset(rack):
+    """Where the builder writes a spec rack's preset: beside its source, under the rack's name."""
+    return rack["rack"].rsplit("/", 1)[0] + "/" + rack["name"] + ".adg"
+
+
 def _load_one(live, address, uri):
     """Load a browser item onto a track and return the one new device."""
     before = live.send("get_device_chain", dict(address))
@@ -1515,6 +1619,23 @@ def _load_again(live, address, uri, device, variations):
                            % (held[0] if held else "no", variations))
 
 
+def _load_preset(live, fix, sleep):
+    """Write a copy of the saved device preset with its files in their slots, wait for the browser to list it, load it."""
+    device, address = fix["preset"], {"track_index": fix["track_index"], "track_type": fix["track_type"]}
+    written = live.send("device_preset", {"action": "write", "source": device["preset"], "name": device["name"],
+                                          "files": dict(device["files"]), "replace": True})
+    uri = None
+    for _ in range(20):
+        listed = live.send("get_browser_items_at_path", {"path": written["browser_path"]}).get("items", [])
+        uri = next((item["uri"] for item in listed if item.get("name") == written["file_name"]), None)
+        if uri is not None:
+            break
+        sleep(1.5)
+    if uri is None:
+        raise RuntimeError("Live's browser did not list %s within 30 seconds of it being written" % written["path"])
+    _load_one(live, address, uri)
+
+
 def _load_rack(live, fix, sleep, notes):
     """Write the rack's preset with its macros, load it, and give it its
     variations. A variation stated as Live shows it (\"-6 dB\") is turned into
@@ -1524,7 +1645,7 @@ def _load_rack(live, fix, sleep, notes):
     variations = rack.get("variations", [])
     direct = all(not isinstance(value, str) for variation in variations for value in variation["macros"].values())
     def write(found=None):
-        fields = {"action": "write", "source": rack["rack"], "name": rack["name"], "replace": True}
+        fields = {"action": "write", "source": rack["rack"], "name": rack["name"], "replace": True, "stamp": _rack_stamp(rack)}
         if rack.get("macros"):
             fields["macros"] = rack["macros"]
         if rack.get("plugins"):
@@ -1532,6 +1653,8 @@ def _load_rack(live, fix, sleep, notes):
             fields["plugins"] = [{"device": item["device"], "vital": vital_patch.compile_patch(item["vital"])} for item in rack["plugins"]]
         if rack.get("chains"):
             fields["chains"] = rack["chains"]
+        if rack.get("modulators"):
+            fields["modulators"] = rack["modulators"]
         if found:
             fields["variations"] = [{"name": variation["name"], "values": [{"macro": index_of[key], "value": value}
                                                                              for key, value in values.items()]}
@@ -1547,6 +1670,12 @@ def _load_rack(live, fix, sleep, notes):
         sleep(1.5)
     if uri is None:
         raise RuntimeError("Live's browser did not list %s within 30 seconds of it being written" % written["path"])
+    if fix.get("replaces"):
+        # The rack on the track is an older build of this one. A rack loaded over one that looks the same gives
+        # Live's side nothing to observe, so the old one is renamed first: the new one is then known by its name,
+        # and if the load fails the rack left on the track is plainly the old one and is replaced on the next run.
+        live.send("edit_device", dict(address, target_id=fix["target_id"], action="rename", name=rack["name"] + " (being replaced)",
+                                      device_path=fix["replaces"]["device_path"], device_id=fix["replaces"]["target_id"]))
     device = _load_one(live, address, uri)
     if not variations or direct:
         return
@@ -1613,13 +1742,15 @@ def _apply(live, diffs, applied, uris, size, sleep=None, notes=None):
         finally:
             del waiting[:]
     for diff in diffs:
-        if isinstance(diff.fix, list) or diff.fix[0] not in ("load_plugin", "load_rack"):
+        if isinstance(diff.fix, list) or diff.fix[0] not in ("load_plugin", "load_rack", "load_preset"):
             waiting.append(diff)
             continue
         flush()
         try:
             if diff.fix[0] == "load_rack":
                 _load_rack(live, diff.fix[1], sleep or time.sleep, notes if notes is not None else [])
+            elif diff.fix[0] == "load_preset":
+                _load_preset(live, diff.fix[1], sleep or time.sleep)
             else:
                 _load_plugin(live, diff.fix[1], uris)
         except Exception as error:
@@ -1637,7 +1768,20 @@ def _missing_racks(spec, state, live):
     sources = [path for rack in racks for path in [rack["rack"]] + [chain["preset"] for chain in rack.get("chains", []) if "preset" in chain]]
     sources = list(dict.fromkeys(sources))
     answers = live.read([("rack_preset", {"action": "read", "source": source}) for source in sources]) if sources else []
-    return ["saved rack '%s' cannot be used: %s" % (source, answer["error"]) for source, answer in zip(sources, answers) if "error" in answer]
+    problems = ["saved rack '%s' cannot be used: %s" % (source, answer["error"]) for source, answer in zip(sources, answers) if "error" in answer]
+    presets = [diff.fix[1]["preset"] for diff in differences(spec, state) if isinstance(diff.fix, tuple) and diff.fix[0] == "load_preset"]
+    for section, track, _ in _wanted_tracks(spec):
+        if state["detail"].get((section, track["name"])) is None:
+            presets += [device for device in track.get("devices", []) if "preset" in device]
+    answers = live.read([("device_preset", {"action": "read", "source": device["preset"]}) for device in presets]) if presets else []
+    for device, answer in zip(presets, answers):
+        if "error" in answer:
+            problems.append("saved preset '%s' cannot be used: %s" % (device["preset"], answer["error"]))
+            continue
+        slots = [entry["slot"] for entry in answer.get("files", [])]
+        problems += ["saved preset '%s' has no slot named '%s'; it has: %s" % (device["preset"], slot, ", ".join(slots) or "none")
+                     for slot in device["files"] if slot not in slots]
+    return problems
 
 
 def build(spec, send, sleep=None):
@@ -1967,19 +2111,26 @@ def exports(spec, folder):
     return {"spec": spec["name"], "complete": all(row["status"] == "ok" for row in rows), "folder": folder, "exports": rows}
 
 
-def export_files(spec, send, folder, desktop, sleep=None, exists=None, size=None, folder_exists=None, clock=None):
+def export_files(spec, send, folder, desktop, sleep=None, exists=None, size=None, folder_exists=None, clock=None, separator=None):
     """Export each file of the spec that has a stretch (from, to) and is not in
-    `folder` yet, by driving Live's export dialog with keys. The dialog's own
+    `folder` yet, by driving Live's export dialog. `separator` is the Live
+    machine's ("\\" or "/"; this machine's kind unless given). The dialog's own
     settings are used as they are. Stops at the first export Live does not
     carry out. Checking the files is the exports action."""
     import os
     from . import live_keys
+    if separator is None:
+        separator = "/" if isinstance(desktop, live_keys.MacDesktop) else "\\"
     mounted = re.match(r"^/mnt/([a-z])/(.*)$", folder or "")
-    if mounted:
-        folder = "%s:\\%s" % (mounted.group(1).upper(), mounted.group(2).replace("/", "\\"))
-    if not re.match(r"^[A-Za-z]:\\", folder or ""):
-        raise Refused(["the folder must be one Live's machine can be told, as a full Windows path (C:\\...) or under /mnt/c; got %r" % folder])
-    folder = folder.rstrip("\\")
+    if separator == "/":
+        if not re.match(r"^/[^/]", folder or ""):
+            raise Refused(["the folder must be a full path on the Mac (/Users/...); got %r" % folder])
+    else:
+        if mounted:
+            folder = "%s:\\%s" % (mounted.group(1).upper(), mounted.group(2).replace("/", "\\"))
+        if not re.match(r"^[A-Za-z]:\\", folder or ""):
+            raise Refused(["the folder must be one Live's machine can be told, as a full Windows path (C:\\...) or under /mnt/c; got %r" % folder])
+    folder = folder.rstrip(separator)
     if not any("from" in export for export in spec["exports"]):
         raise Refused(["no export of the spec has a from and to, so there is nothing to export; give each file its stretch"])
     kinds = dict(sleep=sleep or time.sleep, exists=exists, size=size, folder_exists=folder_exists, clock=clock or time.monotonic)
@@ -1988,7 +2139,7 @@ def export_files(spec, send, folder, desktop, sleep=None, exists=None, size=None
     rows, stopped = [], False
     for export in spec["exports"]:
         row = {"name": export["name"], "file": export["file"]}
-        path = "%s\\%s" % (folder, export["file"])
+        path = folder + separator + export["file"]
         if "from" not in export:
             row["status"] = "no stretch"
         elif check(path):
@@ -2071,7 +2222,7 @@ def describe(report):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Build the open Live set from a session spec, or audit it against one.")
-    parser.add_argument("action", choices=("audit", "build", "check", "levels", "loudness", "exports", "export"),
+    parser.add_argument("action", choices=("audit", "build", "check", "levels", "loudness", "exports", "export", "patch"),
                         help="audit: compare, change nothing. build: write what differs. check: only check the spec file. "
                              "levels: play the spec's measure window and compare each track's peak with its target. "
                              "loudness: record the master's loudness window and compare it with the target. "
@@ -2082,6 +2233,8 @@ def main(argv=None):
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
     parser.add_argument("--set", action="store_true", help="with levels: turn each track's gain device to reach its target; "
                         "with loudness: turn the master's gain device")
+    parser.add_argument("--from", dest="source", help="with patch: the saved set (.als) to read; it is not changed")
+    parser.add_argument("--to", dest="target", help="with patch: the new set (.als) to write")
     parser.add_argument("--folder", help="with exports and export: the folder the exported files are in or go to (default: the spec's own folder)")
     options = parser.parse_args(argv)
     if options.set and options.action not in ("levels", "loudness"):
@@ -2092,6 +2245,23 @@ def main(argv=None):
         spec = load_spec(options.spec)
         if options.action == "check":
             print("The spec is well formed.")
+            return 0
+        if options.action == "patch":
+            from . import set_file
+            if not options.source or not options.target:
+                print("patch needs --from and --to: the saved set to read and the new set to write")
+                return 2
+            if not spec.get("set_file"):
+                print("The spec has no set_file section, so there is nothing to patch.")
+                return 2
+            try:
+                done = set_file.patch_file(options.source, options.target, spec["set_file"])
+            except ValueError as error:
+                print("Not written: %s" % error)
+                return 2
+            print(json.dumps(done, indent=2) if options.json else "\n".join(
+                ["%s: wrote %s" % (spec["name"], done["written"])] + ["  " + line for line in done["changes"]]
+                + ["Open it in Live (File > Open Live Set). The set it was made from is unchanged."]))
             return 0
         import os
         if options.action == "exports":

@@ -49,12 +49,14 @@ ExpectedClass = Annotated[Optional[str], Field(description="Optional extra check
 # Tools that are carried out by this server through many script commands,
 # rather than being one script command of the same name.
 SERVER_SIDE_TOOLS = frozenset(("audit_session", "build_session", "measure_levels", "stage_levels", "stage_loudness",
-                              "save_set", "export_audio", "export_session",
+                              "save_set", "export_audio", "export_session", "freeze_track", "set_file", "open_set", "modulate",
                               "measure_audio_file", "check_audio_file", "compare_audio_files", "check_exports", "capture_audio",
                               "prepare_audio_file", "check_file_names", "licence_log", "vital_patch"))
 
-KEYS_NOTE = ("Keys go to the Live machine's desktop: Live is brought to the front and nothing is pressed unless the window in front "
-             "is Live's and the one expected. Windows only so far, and off unless the MCP server runs with ABLETON_MCP_KEYS=on.")
+KEYS_NOTE = ("This drives Live's own menus and dialogs on the Live machine, which the MCP server must run on: on Windows by "
+             "window messages (no keystrokes, Live may stay in the background), on the Mac through System Events (Live comes "
+             "to the front; the driver there is new and not yet proven). No text is ever typed. Off unless the MCP server "
+             "runs with ABLETON_MCP_KEYS=on.")
 
 # prepare_audio_file: the function in ears.prepare, what it reads, and the fields that go with it (the first ones are needed).
 PREPARE_ACTIONS = {
@@ -116,6 +118,17 @@ DESCRIPTIONS = {
         "names in Live's API. set_chain_selector sets the chain selector to value (0..127). Macro knobs are "
         "ordinary parameters: set them with set_device_parameter_value. Mapping a macro to a parameter is not "
         "possible through Live's API. The result lists chains, macros and variation counts."),
+    "device_preset": (
+        "Give a Max for Live device the audio file it plays (an impulse response for Convolution Reverb Pro, a grain "
+        "source for Granulator III), which Live's scripting interface cannot do, by way of a preset file. The device "
+        "must first be saved as a preset in Live with any file of yours in the slot (the disk icon on the device), "
+        "which puts a .adv file in the User Library; source is that file as Presets/.../name.adv. action read gives "
+        "the device and its slots (Drop A and Drop B for Convolution Reverb Pro, SampleDrop for Granulator III) with "
+        "the file each holds. action write makes a copy named name beside the source with files: {slot: path}; a path "
+        "is inside the User Library (Samples/...) or a full path on the Live machine, and a file from elsewhere is "
+        "copied into the User Library's Samples/Imported, as Live does when it saves such a preset. The source is "
+        "never changed. Load the result from the returned browser_path with load_browser_item, or name it in a "
+        "session spec. A silent file is refused."),
     "rack_preset": (
         "Give a rack macro mappings, which Live's scripting interface cannot do, by way of a preset file. The "
         "rack must first be saved as a preset in Live (the disk icon on the rack), which puts a .adg file in "
@@ -283,11 +296,58 @@ DESCRIPTIONS = {
         "A level that does not follow its gain is reported, not chased. audit_session and build_session do not "
         "measure levels."),
     "save_set": (
-        "Save the open Live set, by sending Live the save key (Live has no call that saves). " + KEYS_NOTE + " Refuses a set that "
-        "has never been saved (the key would open a dialog) and any moment when Live shows a window besides its main one. "
-        "Returns saved and the set's name; unchanged when there was nothing to save."),
+        "Save the open Live set (Live has no call that saves). " + KEYS_NOTE + " With no path: File > Save, refused for a set "
+        "that has never been saved. With path (a full path on the Live machine ending in .als, never an existing file): "
+        "Save As, after which the open set is the new one; with copy=true: Save a Copy, which leaves the open set as it "
+        "is. Live puts a set saved outside a project folder into a new '<name> Project' folder there; file in the result "
+        "says where it went. Refuses any moment when Live shows a window besides its main one. Returns saved and the "
+        "set's name; unchanged when there was nothing to save."),
+    "open_set": (
+        "Open a Live set from its file (File > Open Live Set). " + KEYS_NOTE + " path is the full path of the .als on the "
+        "Live machine. Refused while the open set has unsaved changes, because Live would ask what to do with them: "
+        "save it first (save_set). Returns the set now open and the one that was. The Remote Script answers for the "
+        "newly opened set from then on; track indexes and identity tokens of the old set no longer hold."),
+    "modulate": (
+        "Point the MCP's own Max for Live modulator (an LFO or an envelope follower) at one parameter anywhere in the "
+        "set: a device on another track, a device inside a rack (up to two racks deep), or a track's volume, pan or "
+        "send. track_index is the track the modulator sits on; it is loaded there from the User Library if no device "
+        "of that name is on it. target is {track_index, track_type, device_path, parameter: the parameter's name} or "
+        "{track_index, track_type, mixer: volume | pan | send, send_index}. settings may hold source (lfo, envelope), "
+        "shape (sine, triangle, saw_up, saw_down, square), rate in Hz (0.01 to 20), min and max in percent of the "
+        "parameter's range (max below min inverts), and for the envelope follower, which listens to the modulator's "
+        "own track, attack and release in ms and gain in dB. The modulator takes the parameter over: Live greys it "
+        "out and it cannot be set or automated meanwhile; map false lets it go, where it stays at the last value. "
+        "The device finds its target by position, so it must be pointed again after tracks or devices are reordered. "
+        "The device file is put in the User Library by ableton-mcp-install-script on the Live machine."
+    ),
+    "set_file": (
+        "Read a saved Live set file, or write a patched copy of it, for the things Live's scripting interface has no "
+        "place for: automation on return tracks and the master, a send's pre/post switch, a clip's Follow Action, an "
+        "Arrangement audio clip's fades. Works on files only and never talks to Live: source is a saved .als the "
+        "server can read and is never changed; with action patch a new file target is written (never over a file) "
+        "and must then be opened in Live (open_set, or by hand). So the usual order is save_set with copy, set_file "
+        "patch, open_set. action read lists tracks (returns and master included) with their devices, the "
+        "parameters of each that can be automated under the names the file uses (Utility's gain is Gain), clips and "
+        "pre/post sends. changes is {automation: [{track, parameter, points: [{time (beats), value}]}], sends: "
+        "[{return, pre}], follow_actions: [{track, clip, after (beats), a, b, chance_a, chance_b}], fades: [{track, "
+        "clip, in, out (beats)}]}. track is a name, or master. parameter is volume, panning, {send: return name} or "
+        "{device, parameter}. Volume and send values are dB (-inf for off); a switch takes true or false; any other "
+        "value is in the file's own units, which read lists the limits of in its refusals (Utility's Gain is a "
+        "factor: 0.5 is -6 dB). A lane already there is replaced. Lines between points are straight in the file's "
+        "units, so a long dB fade bends: give points in between. Follow actions: stop, again, previous, next, "
+        "first, last, any, other. The format is unpublished and was read from sets saved by Live 12.4.1."),
+    "freeze_track": (
+        "Freeze, unfreeze or flatten a track (Live has no call for it). " + KEYS_NOTE + " action freeze and unfreeze choose "
+        "Edit > Freeze Track; flatten chooses Edit > Bounce Track in Place (Live 12.2 and later), which renders the track "
+        "to audio and removes its devices: a MIDI track becomes an audio track with a new target_id, returned. Undo in "
+        "Live takes a flatten back. The track is selected in the Session view for the command (in the Arrangement Live "
+        "applies it to the time selection, which can span every track) and selection and view are put back. Refuses "
+        "while Live plays, a track Live cannot freeze (a group, a return, the master, a track monitoring its input), and "
+        "a flatten of a track with no devices. The call lasts as long as the render (a 40-minute track took under three "
+        "minutes); timeout_s is how long to wait, 900 unless given. If Live answers with a message box it is left for "
+        "the user to read and the track stays selected."),
     "export_audio": (
-        "Export a stretch of the Arrangement to a new WAV file, by driving Live's export dialog with keys (Live has no call "
+        "Export a stretch of the Arrangement to a new WAV file, by driving Live's export dialog (Live has no call "
         "that exports). " + KEYS_NOTE + " Give path as a full path on the Live machine (C:\\...\\name.wav; never an existing "
         "file), start and length in beats. The stretch is marked with the loop brace, which is put back; the dialog's own "
         "settings (rendered track, sample rate, bit depth, normalise) are used as they were last left, so set them once by "
@@ -902,16 +962,95 @@ def register_tools(mcp, get_connection):
     async def with_keys(work) -> str:
         from . import live_keys
         if os.environ.get("ABLETON_MCP_KEYS", "").strip().lower() not in ("on", "1", "true", "yes"):
-            raise ToolError("Saving and exporting press keys on the Live machine's desktop, which is off by default. To allow it, "
-                            "run the MCP server with ABLETON_MCP_KEYS=on. Nothing was pressed.")
+            raise ToolError("This drives Live's menus and dialogs on the Live machine's desktop, which is off by default. To allow "
+                            "it, run the MCP server with ABLETON_MCP_KEYS=on. Nothing was done.")
         try:
             return json.dumps(await asyncio.to_thread(work, live_keys, live_keys.desktop()), allow_nan=False)
         except live_keys.Refused as error:
             raise ToolError(str(error)) from None
 
     @tool
-    async def save_set() -> str:
-        return await with_keys(lambda live_keys, desktop: live_keys.save(desktop))
+    async def save_set(
+        path: Annotated[Optional[str], Field(description="Save As: the new set as a full path on the Live machine ending in .als. Omit to save in place.")] = None,
+        copy: Annotated[Optional[bool], Field(description="With path: true saves a copy and leaves the open set as it is.")] = None,
+    ) -> str:
+        if path is None and copy:
+            raise ToolError("copy needs a path to save the copy under. Nothing was done.")
+        if path is None:
+            return await with_keys(lambda live_keys, desktop: live_keys.save(desktop))
+        return await with_keys(lambda live_keys, desktop: live_keys.save_as(desktop, path, copy=bool(copy)))
+
+    @tool
+    async def open_set(
+        path: Annotated[str, Field(description="The set to open, as a full path on the Live machine ending in .als.")],
+    ) -> str:
+        return await with_keys(lambda live_keys, desktop: live_keys.open_set(desktop, path))
+
+    @tool
+    async def modulate(
+        track_index: Annotated[int, Field(description="The track the modulator sits on (or is loaded onto), by its index among the regular tracks.")],
+        target: Annotated[dict[str, Any], Field(description="{track_index, track_type, device_path, parameter} or {track_index, track_type, mixer, send_index}.")],
+        settings: Annotated[Optional[dict[str, Any]], Field(description="Any of source, shape, rate, min, max, attack, release, gain.")] = None,
+        name: Annotated[Optional[str], Field(description="The modulator's device name on the track, to tell several apart. 'MCP Modulator' unless given.")] = None,
+        map: Annotated[Optional[bool], Field(description="false lets the parameter go. true unless given.")] = None,
+    ) -> str:
+        from . import max_modulator
+        from .script_handshake import require_capability
+        for needed in ("get_rack", "edit_device"):
+            missing = require_capability(needed)
+            if missing:
+                raise ToolError(missing)
+        connection = get_connection()
+        def work():
+            return max_modulator.modulate(connection.send_command, track_index, target, settings, name=name or max_modulator.DEVICE_NAME,
+                                          map=True if map is None else map)
+        try:
+            return json.dumps(await asyncio.to_thread(work), allow_nan=False)
+        except (ValueError, RuntimeError) as error:
+            raise ToolError(str(error)) from None
+
+    @tool
+    async def set_file(
+        action: Annotated[Literal["read", "patch"], Field(description="read lists what the set file holds; patch writes a changed copy.")],
+        source: Annotated[str, Field(description="A saved Live set (.als) this server can read. It is never changed.")],
+        target: Annotated[Optional[str], Field(description="With patch: the new .als to write. Never an existing file.")] = None,
+        changes: Annotated[Optional[dict[str, Any]], Field(description="With patch: {automation, sends, follow_actions, fades}, as the tool's description lays out.")] = None,
+    ) -> str:
+        from . import set_file as files
+        def work():
+            if action == "read":
+                return files.describe(files.read_file(server_path(source)))
+            if target is None or changes is None:
+                raise ValueError("patch needs target and changes")
+            return files.patch_file(server_path(source), server_path(target), changes)
+        try:
+            return json.dumps(await asyncio.to_thread(work), allow_nan=False)
+        except ValueError as error:
+            raise ToolError(str(error) + ". Nothing was written.") from None
+
+    @tool
+    async def freeze_track(
+        track_index: Annotated[int, Field(description="The track, by its index among the regular tracks.")],
+        action: Annotated[Literal["freeze", "unfreeze", "flatten"], Field(description="flatten renders the track to audio in place and removes its devices.")],
+        target_id: Annotated[Optional[str], Field(description="The track's identity token; when given, another track at that index is refused.")] = None,
+        timeout_s: Annotated[Optional[float], Field(description="How long to wait for the render, in seconds. 900 unless given.")] = None,
+    ) -> str:
+        from .script_handshake import require_capability
+        missing = require_capability("select_track")
+        if missing:
+            raise ToolError(missing)
+        connection = get_connection()
+        track = {"track_index": track_index}
+        if target_id is not None:
+            track["target_id"] = target_id
+        def work(live_keys, desktop):
+            try:
+                return live_keys.freeze(desktop, connection.send_command, track, action, timeout_s=900.0 if timeout_s is None else float(timeout_s))
+            except live_keys.Refused:
+                raise
+            except Exception as error:
+                raise live_keys.Refused(str(error))
+        return await with_keys(work)
 
     @tool
     async def export_audio(
@@ -1176,6 +1315,29 @@ def register_tools(mcp, get_connection):
             raise ToolError(str(error)) from None
 
     @tool
+    async def device_preset(
+        action: Annotated[Literal["read", "write"], Field(description="read lists the device's file slots; write makes a copy with other files in them.")],
+        source: Annotated[str, Field(description="The saved device preset in Live's User Library, as Presets/.../name.adv.")],
+        name: Annotated[Optional[str], Field(description="With write: the new preset's file name, without .adv. It is written beside the source.")] = None,
+        files: Annotated[Optional[dict[str, str]], Field(
+            description="With write: {slot: file}. A file is a path inside the User Library (Samples/...) or a full path on the Live machine.")] = None,
+        replace: Annotated[Optional[bool], Field(description="With write: true replaces a preset of that name.")] = None,
+    ) -> str:
+        for path in (files or {}).values() if isinstance(files, dict) else ():
+            local = server_path(path) if isinstance(path, str) else ""
+            if os.path.isabs(local) and os.path.isfile(local):
+                try:
+                    import numpy
+                    import soundfile
+                    with soundfile.SoundFile(local) as handle:
+                        silent = all(not numpy.any(block) for block in handle.blocks(blocksize=65536))
+                except Exception:
+                    silent = False                       # not readable here: the script on the Live machine decides
+                if silent:
+                    raise ToolError(f"{path} is silent, which no device can use as its sound. Nothing was written.")
+        return await send("device_preset", action=action, source=source, name=name, files=files, replace=replace)
+
+    @tool
     async def rack_preset(
         action: Annotated[Literal["read", "write"], Field(description="read lists what a rack preset holds; write makes a copy with macro mappings.")],
         source: Annotated[str, Field(description="The saved rack preset in Live's User Library, as Presets/.../name.adg.")],
@@ -1190,6 +1352,10 @@ def register_tools(mcp, get_connection):
                         "\"name\": text, \"zone\": n or [low, high], \"empty\": true}]. Macro paths then count these chains.")] = None,
         plugins: Annotated[Optional[list[dict[str, Any]]], Field(
             description="With write: patches for Vital instances in the rack, [{\"device\": [chain, device], \"vital\": a patch as vital_patch takes it}].")] = None,
+        modulators: Annotated[Optional[list[dict[str, Any]]], Field(
+            description="With write: what each of Live's LFO devices in the rack moves, [{\"path\": [chain, device] of the LFO, \"target\": "
+                        "{\"path\": [chain, device], \"parameter\": name as read lists it}, \"mode\": \"modulate\" or \"remote\", "
+                        "\"min\": 0-100, \"max\": 0-100}]. The source must be saved with the LFO mapped to something in the rack.")] = None,
     ) -> str:
         if plugins is not None:
             from . import vital_patch as vital
@@ -1203,7 +1369,7 @@ def register_tools(mcp, get_connection):
                     raise ToolError(str(error) + ". Nothing was written.") from None
             plugins = compiled
         return await send("rack_preset", action=action, source=source, name=name, macros=macros, replace=replace, variations=variations,
-                          chains=chains, plugins=plugins)
+                          chains=chains, plugins=plugins, modulators=modulators)
 
     # ── clip properties ──────────────────────────────────────────────────────
     @tool

@@ -49,7 +49,7 @@ EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.18.0"
+SCRIPT_VERSION = "1.19.0"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -115,6 +115,7 @@ INTEGRATION_COMMANDS = {
     "get_transport": ("_cmd_get_transport", False),
     "set_song_settings": ("_cmd_set_song_settings", True),
     "set_arrangement_loop": ("_cmd_set_arrangement_loop", True),
+    "select_track": ("_cmd_select_track", True),
     "jump_to_cue": ("_cmd_jump_to_cue", True),
     "stop_all_clips": ("_cmd_stop_all_clips", True),
 
@@ -156,6 +157,7 @@ INTEGRATION_COMMANDS = {
     "edit_device": ("_cmd_edit_device", True),
     "edit_rack": ("_cmd_edit_rack", True),
     "rack_preset": ("_cmd_rack_preset", False),
+    "device_preset": ("_cmd_device_preset", False),
     "get_device_properties": ("_cmd_get_device_properties", False),
     "set_device_property": ("_cmd_set_device_property", True),
     "get_device_routing": ("_cmd_get_device_routing", False),
@@ -369,7 +371,7 @@ SAFETY_COMMANDS = {
     "playback": set(("start_playback", "stop_playback", "fire_clip", "stop_clip", "fire_scene", "stop_all_clips", "jump_to_cue")),
     "mixer": set(("set_track_mixer", "set_rack_chain")),
     "routing": set(("set_track_routing", "set_track_monitoring", "set_device_routing")),
-    "structure": set(("create_midi_track", "create_audio_track", "create_clip", "create_audio_clip", "duplicate_track", "create_return_track", "create_scene", "duplicate_scene", "move_device", "load_browser_item", "load_instrument_or_effect", "map_rack_magnitude", "duplicate_session_clip_to_arrangement", "capture_midi", "insert_device", "insert_rack_chain", "copy_drum_pad", "rack_preset", "record_arrangement")),
+    "structure": set(("create_midi_track", "create_audio_track", "create_clip", "create_audio_clip", "duplicate_track", "create_return_track", "create_scene", "device_preset", "duplicate_scene", "move_device", "load_browser_item", "load_instrument_or_effect", "map_rack_magnitude", "duplicate_session_clip_to_arrangement", "capture_midi", "insert_device", "insert_rack_chain", "copy_drum_pad", "rack_preset", "record_arrangement")),
     "undo": set(("undo", "redo")),
 }
 
@@ -712,6 +714,259 @@ def _preset_parameter_record(name, node):
 
 def _preset_device_name(node):
     return node.value("UserName", "") or node.value("Name", "")
+
+
+# ── A rack preset's stamp ─────────────────────────────────────────────────────
+# A line of text the writer leaves in the rack's own info text (its Annotation), to say what the preset was built
+# from. Live shows it as the device's info text and otherwise ignores it.
+
+_RACK_ANNOTATION = re.compile(r'(<Annotation Value=")([^"]*)(" />)')
+_RACK_STAMP = re.compile(r"^[A-Za-z0-9 ._:-]{1,120}$")
+
+
+def rack_preset_stamp(text):
+    found = _RACK_ANNOTATION.search(text)
+    return _xml_value(found.group(2)) if found else ""
+
+
+def stamp_rack_preset(text, stamp):
+    """The preset with `stamp` as the info text of its outermost rack."""
+    if not isinstance(stamp, str) or not _RACK_STAMP.match(stamp):
+        raise ValueError("stamp must be 1 to 120 letters, digits, spaces or . _ : -")
+    if _RACK_ANNOTATION.search(text):
+        return _RACK_ANNOTATION.sub(lambda found: found.group(1) + stamp + found.group(3), text, count=1)
+    name = re.search(r'([ \t]*)<UserName Value="[^"]*" />(\r?\n)', text)
+    if not name:
+        raise ValueError("That preset has no place for a stamp")
+    return text[:name.end()] + name.group(1) + '<Annotation Value="%s" />' % stamp + name.group(2) + text[name.end():]
+
+
+# ── Live's LFO inside a rack preset ───────────────────────────────────────────
+# As Live 12.4.1 saves it: the parameter the LFO moves carries a number (its LomId, 0 on every other parameter)
+# and the LFO's references name that number. Which reference is filled says whether the LFO takes the
+# parameter over (Remote) or adds to it (Mod); the range is kept in two pairs of stored parameters.
+
+_LFO_TARGET_REFS = ("obj-7.1::obj-16::obj-5", "obj-7.1::obj-16::obj-130")
+_LFO_MODE_REFS = {"modulate": "obj-7.1::obj-10", "remote": "obj-7.1::obj-5"}
+_LFO_RANGE = {"min": ("TargetMin[11]", "TargetMin[7]"), "max": ("TargetMax[11]", "TargetMax[7]")}
+_LFO_MODE = "mode[11]"
+_VALUE = re.compile(r'Value="([^"]*)"')
+
+
+def _preset_descendants(node, tag):
+    for child in node.children:
+        if child.tag == tag:
+            yield child
+        for found in _preset_descendants(child, tag):
+            yield found
+
+
+class _PresetLfo(object):
+    """The lines of one LFO device that say what it moves."""
+
+    def __init__(self, lines, entry):
+        self.lines, self.path, node = lines, list(entry["path"]), entry["node"]
+        slot = node.child("PatchSlot")
+        files = [found.attributes.get("Value", "") for found in _preset_descendants(slot, "RelativePath")] if slot is not None else []
+        self.is_lfo = node.tag.startswith("MxDevice") and any(name.endswith("/LFO.amxd") for name in files)
+        self.refs, self.stored = {}, {}
+        if not self.is_lfo:
+            return
+        for ref in _preset_descendants(node, "MxDIdRef"):
+            if ref.child("LomId") is not None:
+                self.refs[ref.value("Name", "")] = ref.child("LomId").start
+        holder = node.child("ParameterList")
+        for child in (_preset_descendants(holder, "Remoteable") if holder is not None else []):
+            self.stored[child.parent.value("Name", "")] = child.start
+        wanted = list(_LFO_TARGET_REFS) + list(_LFO_MODE_REFS.values())
+        needed = [_LFO_MODE] + [name for names in _LFO_RANGE.values() for name in names]
+        if any(name not in self.refs for name in wanted) or any(name not in self.stored for name in needed):
+            raise ValueError("The LFO at %r is not saved as this Live's LFO is: save the rack once with the LFO mapped to "
+                             "any parameter inside the rack, then use that file as the source" % (self.path,))
+
+    def get(self, line):
+        return _VALUE.search(self.lines[line]).group(1)
+
+    def put(self, line, value):
+        self.lines[line] = _VALUE.sub('Value="%s"' % value, self.lines[line], count=1)
+
+    def number(self):
+        return int(_preset_number(self.get(self.refs[_LFO_TARGET_REFS[0]])) or 0)
+
+    def mode(self):
+        return "remote" if int(_preset_number(self.get(self.stored[_LFO_MODE])) or 0) == 0 else "modulate"
+
+
+def _preset_lfos(text):
+    lines = text.split("\n")
+    top = _preset_tree(lines).child("Ableton")
+    holder = top.child("GroupDevicePreset") if top is not None else None
+    if holder is None:
+        raise ValueError("This file is not a rack preset")
+    rack = _PresetRack(holder, [])
+    return lines, rack, [_PresetLfo(lines, entry) for entry in rack.devices]
+
+
+def describe_rack_modulators(text):
+    """What each of Live's LFOs in a rack preset moves: [{path, device, mode, min, max, target: {path, parameter} or None}]."""
+    lines, rack, held = _preset_lfos(text)
+    found = []
+    for lfo in held:
+        if not lfo.is_lfo:
+            continue
+        number, target = lfo.number(), None
+        for entry in rack.devices if number else []:
+            for label, node in _preset_parameters(entry["node"]):
+                mark = node.child("LomId")
+                if mark is not None and _preset_number(lfo.get(mark.start)) == number:
+                    target = {"path": list(entry["path"]), "parameter": label}
+        found.append({"path": lfo.path, "device": "LFO", "mode": lfo.mode(), "target": target,
+                      "min": float(lfo.get(lfo.stored[_LFO_RANGE["min"][0]])), "max": float(lfo.get(lfo.stored[_LFO_RANGE["max"][0]]))})
+    return found
+
+
+def modulate_rack_preset(text, modulators):
+    """The preset with each given LFO pointed at a parameter of the same preset. A modulator is {path: the LFO's
+    place, target: {path, parameter}, mode?: "modulate" or "remote", min?, max?: 0 to 100 percent of the
+    parameter's range}; what is left out stays as the file has it."""
+    if not isinstance(modulators, list) or not modulators or len(modulators) > 32:
+        raise ValueError("modulators must be a list of 1 to 32 modulators")
+    lines, rack, held = _preset_lfos(text)
+    by_path = dict((tuple(lfo.path), lfo) for lfo in held)
+    entries = dict((tuple(entry["path"]), entry) for entry in rack.devices)
+    references = set(line for lfo in held for line in lfo.refs.values())
+    marks = [n for n, line in enumerate(lines) if line.strip().startswith("<LomId ") and n not in references]
+    taken, done = set(), set()
+    for item in modulators:
+        if not isinstance(item, dict) or set(item) - {"path", "target", "mode", "min", "max"}:
+            raise ValueError("Unknown modulator field; a modulator is {path, target, mode, min, max}")
+        lfo = by_path.get(tuple(item["path"]) if isinstance(item.get("path"), list) else None)
+        if lfo is None:
+            raise ValueError("There is no device at %r in this preset" % (item.get("path"),))
+        if not lfo.is_lfo:
+            raise ValueError("The device at %r is not Live's LFO" % (lfo.path,))
+        if tuple(lfo.path) in done:
+            raise ValueError("The LFO at %r is given twice; it moves one parameter here" % (lfo.path,))
+        done.add(tuple(lfo.path))
+        target = item.get("target")
+        if not isinstance(target, dict) or set(target) != {"path", "parameter"} or not isinstance(target["path"], list):
+            raise ValueError("A modulator's target is {path, parameter}")
+        entry = entries.get(tuple(target["path"]))
+        if entry is None:
+            raise ValueError("There is no device at %r in this preset" % (target["path"],))
+        if entry["path"] == lfo.path:
+            raise ValueError("The LFO at %r cannot be pointed at itself here" % (lfo.path,))
+        parameters = _preset_parameters(entry["node"])
+        nodes = [node for label, node in parameters if label == target["parameter"]]
+        if len(nodes) != 1 or nodes[0].child("LomId") is None:
+            raise ValueError("The device at %r has no parameter %r an LFO can move; it has: %s" % (
+                entry["path"], target["parameter"], ", ".join(label for label, node in parameters if node.child("LomId") is not None)))
+        mark = nodes[0].child("LomId").start
+        if mark in taken:
+            raise ValueError("Parameter %r of the device at %r is given to an LFO twice" % (target["parameter"], entry["path"]))
+        mode = item.get("mode", lfo.mode())
+        if mode not in _LFO_MODE_REFS:
+            raise ValueError("mode must be modulate or remote")
+        if ("min" in item) != ("max" in item):
+            raise ValueError("Give both min and max, or neither")
+        if "min" in item:
+            for key in ("min", "max"):
+                value = item[key]
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 100:
+                    raise ValueError("%s must be a number from 0 to 100 (percent of the parameter's range)" % key)
+            if not item["min"] < item["max"]:
+                raise ValueError("min must be below max")
+        number = lfo.number()
+        if number:
+            for line in marks:                      # what it moved before gives the number up
+                if int(_preset_number(lfo.get(line)) or 0) == number and line not in taken:
+                    lfo.put(line, 0)
+        else:
+            number = max([10] + [int(_preset_number(lfo.get(line)) or 0) + 1 for line in marks + sorted(references)])
+        held_by = int(_preset_number(lfo.get(mark)) or 0)
+        if held_by and held_by != number:
+            raise ValueError("Parameter %r of the device at %r is already moved by another device in this preset"
+                             % (target["parameter"], entry["path"]))
+        lfo.put(mark, number)
+        taken.add(mark)
+        for name in _LFO_TARGET_REFS:
+            lfo.put(lfo.refs[name], number)
+        for key, name in _LFO_MODE_REFS.items():
+            lfo.put(lfo.refs[name], number if key == mode else 0)
+        lfo.put(lfo.stored[_LFO_MODE], 0 if mode == "remote" else 1)
+        for key in ("min", "max") if "min" in item else ():
+            for name in _LFO_RANGE[key]:
+                lfo.put(lfo.stored[name], "%g" % item[key])
+    return "\n".join(lines)
+
+
+# ── Files in a Max for Live device's preset ─────────────────────────────────
+
+DEVICE_PRESET_KINDS = {"MxDeviceAudioEffect": "audio_effect", "MxDeviceInstrument": "instrument", "MxDeviceMidiEffect": "midi_effect"}
+DEVICE_FILE_TYPES = (".wav", ".aif", ".aiff", ".flac")
+_FILE_DROP = re.compile(r'([ \t]*)<MxD(Full|Empty)FileDrop Id="(\d+)">(\r?\n)\s*<Name Value="([^"]*)" />.*?</MxD\2FileDrop>', re.S)
+
+
+def file_reference_crc(data):
+    """Live's OriginalCrc of a file: CRC-16, polynomial 0x8005, from zero, unreflected, over its first 16 KiB.
+    (Found by matching two presets Live 12.4.1 saved.)"""
+    crc = 0
+    for byte in bytearray(data[:16384]):
+        crc ^= byte << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x8005) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+    return crc
+
+
+def _xml_text(value):
+    return value.replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _xml_value(value):
+    return value.replace("&quot;", '"').replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+
+
+def describe_device_preset(text):
+    """What a Max for Live device's preset is and which file each of its slots holds."""
+    root = re.search(r"<Ableton[^>]*>\s*<(\w+)>", text)
+    if not root or root.group(1) not in DEVICE_PRESET_KINDS:
+        raise ValueError("That preset is not a Max for Live device's (%s)" % (root.group(1) if root else "no device in it"))
+    device = re.search(r'<RelativePath Value="[^"]*?([^"/]+)\.amxd" />', text)
+    files = []
+    for drop in _FILE_DROP.finditer(text):
+        name = _xml_value(drop.group(5))
+        if name.startswith("Persistence"):               # the device's own bookkeeping, not a place for a file
+            continue
+        held = re.search(r'<RelativePath Value="([^"]*)" />', drop.group(0)) if drop.group(2) == "Full" else None
+        files.append({"slot": name, "file": _xml_value(held.group(1)) if held else None})
+    return {"kind": DEVICE_PRESET_KINDS[root.group(1)], "device": _xml_value(device.group(1)) if device else None, "files": files}
+
+
+def set_preset_files(text, files):
+    """The preset with these slots holding these files: {slot: {relative, path, size, crc}}, written as Live writes
+    a file of the User Library. Returns (text, description). Everything else is kept as it is."""
+    described = describe_device_preset(text)
+    slots = [entry["slot"] for entry in described["files"]]
+    for slot in files:
+        if slot not in slots:
+            raise ValueError("The preset has no slot named '%s'; it has: %s" % (slot, ", ".join(slots) or "none"))
+    def filled(drop):
+        name = _xml_value(drop.group(5))
+        if name not in files:
+            return drop.group(0)
+        pad, end, new = drop.group(1), drop.group(4), files[name]
+        inner = [("", '<MxDFullFileDrop Id="%s">' % drop.group(3)), ("\t", '<Name Value="%s" />' % drop.group(5)),
+                 ("\t", "<FileRef>"), ("\t\t", "<FileRef>"),
+                 ("\t\t\t", '<RelativePathType Value="6" />'), ("\t\t\t", '<RelativePath Value="%s" />' % _xml_text(new["relative"])),
+                 ("\t\t\t", '<Path Value="%s" />' % _xml_text(new["path"])), ("\t\t\t", '<Type Value="1" />'),
+                 ("\t\t\t", '<LivePackName Value="" />'), ("\t\t\t", '<LivePackId Value="" />'),
+                 ("\t\t\t", '<OriginalFileSize Value="%d" />' % new["size"]), ("\t\t\t", '<OriginalCrc Value="%d" />' % new["crc"]),
+                 ("\t\t\t", '<SourceHint Value="" />'), ("\t\t", "</FileRef>"), ("\t\t", '<LastModDate Value="0" />'),
+                 ("\t\t", "<SourceContext />"), ("\t\t", '<SampleUsageHint Value="0" />'), ("\t", "</FileRef>"),
+                 ("", "</MxDFullFileDrop>")]
+        return end.join(pad + more + line for more, line in inner)
+    changed = _FILE_DROP.sub(filled, text)
+    return changed, describe_device_preset(changed)
 
 
 def describe_rack_preset(text):
@@ -2195,6 +2450,42 @@ class AbletonMCP(ControlSurface):
         if "on" in params: changes.append((song, "loop", params["on"]))
         return self._transaction(changes, lambda: {"loop": bool(song.loop), "loop_start": float(song.loop_start),
                                                    "loop_length": float(song.loop_length), "was": was})
+
+    def _cmd_select_track(self, params):
+        """Select a track, as Live's own commands (Freeze Track, Bounce Track in Place) act on the selected one.
+        Says which was selected before. With no track given: only reports the selected track."""
+        if set(params) - {"track_index", "track_type", "target_id", "expected_track_name", "view"}:
+            raise ValueError("Unknown selection field")
+        names = {"session": "Session", "arrangement": "Arranger"}
+        if "view" in params and params["view"] not in names:
+            raise ValueError("view must be session or arrangement")
+        view = self._song.view
+        def place(track):
+            for kind in ("track", "return", "master"):
+                for index, found in enumerate(self._track_list(kind)):
+                    if same_live_object(found, track):
+                        return {"track_type": kind, "track_index": index, "name": str(found.name)}
+            return None
+        before = place(view.selected_track)
+        if "track_index" not in params and "track_type" not in params:
+            if before is None:
+                raise ValueError("No track is selected")
+            track, result = view.selected_track, dict(before)
+        else:
+            track, kind, index = self._resolve_track(params, False)
+            view.selected_track = track
+            if not same_live_object(view.selected_track, track):
+                raise CommandFailure("not_applied", "Live did not select the track")
+            result = {"track_type": kind, "track_index": index, "name": str(track.name), "was": before}
+        if "view" in params:
+            window = self.application().view
+            result["view_was"] = "session" if window.is_view_visible("Session") else "arrangement"
+            window.show_view(names[params["view"]])
+            window.focus_view(names[params["view"]])
+            result["view"] = params["view"]
+        result.update(target_id=self._identity_for(track), is_frozen=bool(getattr(track, "is_frozen", False)),
+                      can_be_frozen=bool(getattr(track, "can_be_frozen", False)))
+        return result
 
     def _cmd_jump_to_cue(self, params):
         cues = self._song.cue_points
@@ -5631,13 +5922,13 @@ class AbletonMCP(ControlSurface):
                              "Remote Scripts folder")
         return folder
 
-    def _preset_file(self, relative, must_exist):
-        if not isinstance(relative, str) or not relative.lower().endswith(".adg"):
-            raise ValueError("A rack preset is a .adg file")
+    def _preset_file(self, relative, must_exist, kind=".adg"):
+        if not isinstance(relative, str) or not relative.lower().endswith(kind):
+            raise ValueError("A rack preset is a .adg file" if kind == ".adg" else "A device preset is a .adv file")
         parts = relative.replace("\\", "/").split("/")
         if (os.path.isabs(relative) or ":" in relative or parts[0] != "Presets"
                 or any(part in ("", ".", "..") for part in parts)):
-            raise ValueError("The preset must be inside the User Library's Presets folder, given as Presets/.../name.adg")
+            raise ValueError("The preset must be inside the User Library's Presets folder, given as Presets/.../name" + kind)
         library = os.path.realpath(self._user_library())
         path = os.path.realpath(os.path.join(library, *parts))
         if not path.startswith(os.path.join(library, "Presets") + os.sep):
@@ -5646,13 +5937,120 @@ class AbletonMCP(ControlSurface):
             raise ValueError("No such preset in the User Library: " + relative)
         return path, parts
 
+    def _library_audio_file(self, given):
+        """A file for a device's slot as {relative, path, size, crc, copy_from}. One inside the User Library is used
+        where it is; one given by a full path elsewhere is to be copied into Samples/Imported, as Live does on saving."""
+        if not isinstance(given, str) or not given.strip():
+            raise ValueError("Each file is a path: inside the User Library (Samples/...), or a full path on the Live machine")
+        if not given.lower().endswith(DEVICE_FILE_TYPES):
+            raise ValueError("%s is not an audio file a device takes (%s)" % (given, ", ".join(DEVICE_FILE_TYPES)))
+        library = os.path.realpath(self._user_library())
+        copy_from = None
+        if os.path.isabs(given) or re.match(r"^[A-Za-z]:[\\/]", given):
+            source = os.path.realpath(given)
+            if source.startswith(library + os.sep):
+                path = source
+            else:
+                copy_from, path = source, os.path.join(library, "Samples", "Imported", os.path.basename(source))
+        else:
+            parts = given.replace("\\", "/").split("/")
+            path = os.path.realpath(os.path.join(library, *parts))
+            if any(part in ("", ".", "..") for part in parts) or not path.startswith(library + os.sep):
+                raise ValueError("%s is not inside the User Library" % given)
+        if not os.path.isfile(copy_from or path):
+            raise ValueError("No such file: " + given)
+        handle = open(copy_from or path, "rb")
+        try:
+            head = handle.read(16384)
+        finally:
+            handle.close()
+        size = os.path.getsize(copy_from or path)
+        if size == 0:
+            raise ValueError("%s is empty" % given)
+        if size > RACK_PRESET_MAX_BYTES * 16:
+            raise ValueError("%s is too large for a device's slot here" % given)
+        crc = file_reference_crc(head)
+        if copy_from is not None and os.path.exists(path):
+            there = open(path, "rb")
+            try:
+                same = os.path.getsize(path) == size and file_reference_crc(there.read(16384)) == crc
+            finally:
+                there.close()
+            if not same:
+                raise ValueError("The User Library already holds another file named %s in Samples/Imported; rename yours"
+                                 % os.path.basename(path))
+            copy_from = None
+        return {"relative": os.path.relpath(path, library).replace(os.sep, "/"), "path": path.replace(os.sep, "/"),
+                "size": size, "crc": crc, "copy_from": copy_from}
+
+    def _cmd_device_preset(self, params):
+        """Read a Max for Live device's preset in the User Library, or write a copy with other files in its slots."""
+        import gzip
+        import shutil
+        action = params.get("action")
+        if action not in ("read", "write"):
+            raise ValueError("action must be read or write")
+        if set(params) - ({"action", "source"} | ({"name", "files", "replace"} if action == "write" else set())):
+            raise ValueError("Unknown device preset field")
+        source, parts = self._preset_file(params.get("source"), True, ".adv")
+        if os.path.getsize(source) > RACK_PRESET_MAX_BYTES:
+            raise ValueError("That preset is too large to read here")
+        try:
+            handle = gzip.open(source, "rb")
+            try:
+                text = handle.read(RACK_PRESET_MAX_BYTES * 16).decode("utf-8")
+            finally:
+                handle.close()
+        except (IOError, OSError, EOFError, UnicodeDecodeError) as error:
+            raise ValueError("%s cannot be read as a preset: %s" % (params.get("source"), error))
+        if action == "read":
+            return describe_device_preset(text)
+        name, files = params.get("name"), params.get("files")
+        if (not isinstance(name, str) or not name.strip() or len(name) > 120 or name.strip(" .") != name
+                or re.search(r'[\\/:*?"<>|\x00-\x1f]', name)):
+            raise ValueError("name must be a plain file name of 1 to 120 characters, without the .adv")
+        if not isinstance(params.get("replace", False), bool):
+            raise ValueError("replace must be true or false")
+        if not isinstance(files, dict) or not files:
+            raise ValueError("files must name at least one slot: {slot: file}")
+        relative = "/".join(parts[:-1] + [name + ".adv"])
+        target, _ = self._preset_file(relative, False, ".adv")
+        if os.path.normcase(target) == os.path.normcase(source):
+            raise ValueError("The new preset would be written over its own source; give it another name")
+        slots = [entry["slot"] for entry in describe_device_preset(text)["files"]]
+        for slot in files:
+            if slot not in slots:
+                raise ValueError("The preset has no slot named '%s'; it has: %s" % (slot, ", ".join(slots) or "none"))
+        found = dict((slot, self._library_audio_file(given)) for slot, given in files.items())
+        changed, described = set_preset_files(text, found)
+        if os.path.exists(target) and not params.get("replace", False):
+            raise ValueError("%s already exists; pass replace to write over it" % relative)
+        self._check_safety("device_preset", category="structure")
+        for entry in found.values():
+            if entry["copy_from"]:
+                folder = os.path.dirname(entry["path"])
+                if not os.path.isdir(folder):
+                    os.makedirs(folder)
+                shutil.copyfile(entry["copy_from"], entry["path"] + ".part")
+                os.rename(entry["path"] + ".part", entry["path"])
+        partial = target + ".part"
+        handle = gzip.open(partial, "wb")
+        try:
+            handle.write(changed.encode("utf-8"))
+        finally:
+            handle.close()
+        if os.path.exists(target):
+            os.remove(target)
+        os.rename(partial, target)
+        return dict(described, path=relative, file_name=name + ".adv", browser_path="user_library/" + "/".join(parts[:-1]))
+
     def _cmd_rack_preset(self, params):
         """Read a rack preset in the User Library, or write a copy with macro mappings."""
         import gzip
         action = params.get("action")
         if action not in ("read", "write"):
             raise ValueError("action must be read or write")
-        if set(params) - ({"action", "source"} | ({"name", "macros", "variations", "chains", "replace", "plugins"} if action == "write" else set())):
+        if set(params) - ({"action", "source"} | ({"name", "macros", "variations", "chains", "replace", "plugins", "stamp", "modulators"} if action == "write" else set())):
             raise ValueError("Unknown rack preset field")
         if action == "write":
             name = params.get("name")
@@ -5675,7 +6073,7 @@ class AbletonMCP(ControlSurface):
                 raise ValueError("%s cannot be read as a preset: %s" % (relative, error))
         source, parts, text = text_of(params.get("source"))
         if action == "read":
-            return describe_rack_preset(text)
+            return dict(describe_rack_preset(text), stamp=rack_preset_stamp(text), modulators=describe_rack_modulators(text))
         relative = "/".join(parts[:-1] + [name + ".adg"])
         target, _ = self._preset_file(relative, False)
         if os.path.normcase(target) == os.path.normcase(source):
@@ -5695,8 +6093,13 @@ class AbletonMCP(ControlSurface):
         plugins, patched = params.get("plugins"), []
         if plugins is not None:
             mapped, patched = patch_rack_plugins(mapped, plugins)
-        if (chains is None and plugins is None) or params.get("macros") or params.get("variations"):
+        modulators = params.get("modulators")
+        if (chains is None and plugins is None and modulators is None) or params.get("macros") or params.get("variations"):
             mapped = map_rack_preset(mapped, params.get("macros"), params.get("variations"))
+        if modulators is not None:
+            mapped = modulate_rack_preset(mapped, modulators)      # after the chains are arranged: its paths count the new ones
+        if "stamp" in params:
+            mapped = stamp_rack_preset(mapped, params["stamp"])
         described = describe_rack_preset(mapped)              # it must still read as a preset
         if os.path.exists(target) and not params.get("replace", False):
             raise ValueError("%s already exists; pass replace to write over it" % relative)
@@ -5712,7 +6115,8 @@ class AbletonMCP(ControlSurface):
         os.rename(partial, target)
         return {"path": relative, "file_name": name + ".adg", "browser_path": "user_library/" + "/".join(parts[:-1]), "kind": described["kind"],
                 "macros": [macro for macro in described["macros"] if macro["targets"]], "visible_macros": described["visible_macros"],
-                "variations": described["variations"], "chains": described["chains"], "plugins": patched}
+                "variations": described["variations"], "chains": described["chains"], "plugins": patched,
+                "modulators": describe_rack_modulators(mapped)}
 
     # ── Meters ────────────────────────────────────────────────────────────────
 

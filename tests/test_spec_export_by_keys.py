@@ -41,6 +41,14 @@ def run(rig, data=None, folder="C:\\Out", present=()):
                            folder_exists=lambda found: found == "C:\\Out", clock=Clock())
 
 
+def test_on_a_mac_the_folder_is_a_path_of_its_own_kind(rig):
+    desktop, live = rig
+    report = sb.export_files(sb.parse_spec(SPEC), live, "/Users/me/Music/Out/", desktop, sleep=lambda seconds: None,
+                             exists=lambda found: found in desktop.files, size=lambda found: desktop.files[found],
+                             folder_exists=lambda found: found == "/Users/me/Music/Out", clock=Clock(), separator="/")
+    assert report["exports"][1]["status"] == "exported" and "/Users/me/Music/Out/T1.wav" in desktop.files
+
+
 def test_each_file_with_a_stretch_is_exported_from_that_stretch(rig):
     desktop, live = rig
     report = run(rig)
@@ -56,7 +64,7 @@ def test_a_file_that_is_already_there_is_not_exported_again(rig):
     desktop, live = rig
     report = run(rig, present=["T1.wav"])
     assert [(row["file"], row["status"]) for row in report["exports"]][:2] == [("T1_OUT_4min.wav", "exported"), ("T1.wav", "present")]
-    assert len([keys for keys in desktop.sent if keys == "^+r"]) == 1
+    assert len([chosen for chosen in desktop.sent if chosen == "File > Export Audio/Video..."]) == 1
 
 
 def test_a_spec_whose_files_all_have_stretches_is_complete(rig):
@@ -169,6 +177,26 @@ def test_the_tools_save_and_export_once_switched_on(wired, monkeypatch):
     assert made["exported"] and made["file"] == "C:\\Out\\a.wav" and (made["from_beat"], made["length_beats"]) == (8.0, 16.0)
     report = tool("export_session", spec_path=path, folder="C:\\Out")
     assert [row["status"] for row in report["exports"]] == ["exported", "exported", "no stretch"]
+
+
+def test_save_set_with_a_path_saves_under_that_name_or_a_copy(wired, monkeypatch):
+    desktop, live, path = wired
+    monkeypatch.setenv("ABLETON_MCP_KEYS", "on")
+    desktop.project_folders.add("C:\\Sets")
+    copy = tool("save_set", path="C:\\Sets\\Threshold v2.als", copy=True)
+    assert copy["copy"] is True and copy["set"] == "Threshold" and desktop.sent == ["File > Save a Copy..."]
+    named = tool("save_set", path="C:\\Sets\\Threshold v3.als")
+    assert named["set"] == "Threshold v3" and named["file"] == "C:\\Sets\\Threshold v3.als"
+    with pytest.raises(ToolError, match="path"):
+        tool("save_set", copy=True)
+
+
+def test_an_export_puts_the_selected_track_back(wired, monkeypatch):
+    desktop, live, path = wired
+    monkeypatch.setenv("ABLETON_MCP_KEYS", "on")
+    tool("export_audio", path="C:\\Out\\a.wav", start=8, length=16)
+    selections = [params for command, params in live.sent if command == "select_track"]
+    assert selections == [{}, {"track_index": 3, "track_type": "track"}]
 
 
 def test_a_refusal_reaches_the_caller_in_words(wired, monkeypatch):
