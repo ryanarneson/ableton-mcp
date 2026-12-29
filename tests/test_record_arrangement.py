@@ -39,8 +39,9 @@ class Song:
         if self.is_playing and self.record_mode:
             for track in self.tracks:
                 if track.arm:
-                    track.arrangement_clips.append(Clip(track.name + " take", self.start_time, self.start_time + 30.0,
-                                                        "C:\\Set\\Samples\\Recorded\\0001 MCP capture.wav"))
+                    track.arrangement_clips.append(getattr(self, "take", Clip)(
+                        track.name + " take", self.start_time, self.start_time + 30.0, "C:\\Set\\Samples\\Recorded\\0001 MCP capture.wav"))
+                    track.arrangement_clips[-1].track = track
         self.is_playing = False
         self.current_song_time = self.start_time + 30.0
 
@@ -94,6 +95,40 @@ def test_stopping_gives_the_recorded_file_and_puts_everything_back(rig):
     assert result["file_path"] == "C:\\Set\\Samples\\Recorded\\0001 MCP capture.wav"
     assert (result["start_time"], result["end_time"], result["from_beat"]) == (750.0, 780.0, 750.0)
     assert result["clip_index"] == 0 and result["track_index"] == 1
+
+
+class CroppedByLive(Clip):
+    """Live's crop writes the clip's stretch to a new file and puts a new clip in the old one's place."""
+    def crop(self):
+        new = Clip(self.name, self.start_time, self.end_time, "C:\\Set\\Samples\\Processed\\Crop\\MCP capture.wav")
+        self.track.arrangement_clips[self.track.arrangement_clips.index(self)] = new
+
+
+class CropFails(Clip):
+    def crop(self):
+        raise RuntimeError("Live would not crop")
+
+
+def test_the_take_is_cropped_so_its_file_can_be_read_at_once(rig):
+    # Live on Windows holds a new recording's file locked until Live closes; a cropped clip has a file of its own that is free.
+    rs, inst, song = rig
+    song.take = CroppedByLive
+    finish(start(inst))
+    result = finish(inst._cmd_record_arrangement({"action": "stop"}))
+    assert result["file_path"] == "C:\\Set\\Samples\\Processed\\Crop\\MCP capture.wav" and result["cropped"] is True
+    assert result["recorded_file_path"] == "C:\\Set\\Samples\\Recorded\\0001 MCP capture.wav"
+    assert (result["start_time"], result["end_time"], result["clip_index"]) == (750.0, 780.0, 0)
+    assert len(song.tracks[1].arrangement_clips) == 1
+
+
+@pytest.mark.parametrize("take", [Clip, CropFails])
+def test_a_take_live_cannot_crop_is_returned_as_recorded(rig, take):
+    rs, inst, song = rig
+    song.take = take
+    finish(start(inst))
+    result = finish(inst._cmd_record_arrangement({"action": "stop"}))
+    assert result["file_path"] == "C:\\Set\\Samples\\Recorded\\0001 MCP capture.wav" and result["cropped"] is False
+    assert "recorded_file_path" not in result
 
 
 def test_a_track_that_was_armed_before_stays_armed(rig):

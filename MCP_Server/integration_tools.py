@@ -195,7 +195,9 @@ DESCRIPTIONS = {
         "arm state and start marker are back as they were. The new clip stays on the track. Returns recorded (the clip and "
         "its file_path) and measured, the figures of measure_audio_file for that file, with passed and checks when expect is given (as "
         "for check_audio_file). The file is read from the machine running the MCP server: when it cannot be read there "
-        "measured is null and not_measured says why. On Windows Live keeps a new recording locked until the set is saved."),
+        "measured is null and not_measured says why. The take is cropped in Live so that its file is one Live has let go of "
+        "(on Windows Live keeps the recording itself locked until Live closes): file_path is the cropped file, in the "
+        "project's Samples/Processed/Crop, and recorded_file_path the recording."),
     "prepare_audio_file": (
         "Make a new audio file from existing ones, without Live. The source is never changed and nothing is written over a "
         "file unless replace is true; the new file keeps the source's sample rate and channels and is 24-bit unless "
@@ -920,7 +922,7 @@ def register_tools(mcp, get_connection):
         except ValueError as error:
             result["not_measured"] = (
                 "The recording was made but its file could not be read from the machine running the MCP server (%s). On Windows "
-                "Live keeps a new recording locked until the set is saved: save the set, then call measure_audio_file with path=%r. "
+                "Live keeps a new recording locked until Live closes when it could not crop the take: measure_audio_file with path=%r will work then. "
                 "If Live runs on another machine, the file is on that machine." % (error, recorded.get("file_path")))
         if want is not None and result["measured"] is not None:
             judged = export_checks.judge(result["measured"], want)

@@ -5742,7 +5742,28 @@ class AbletonMCP(ControlSurface):
         track = state["track"]
         song.stop_playing()
         waited = {"ticks": 0}
+        def path_of(clip):
+            try:
+                return str(clip.file_path)
+            except (AttributeError, RuntimeError):
+                return None
+        def result():
+            take = waited["take"]
+            index = next((i for i, current in enumerate(song.tracks) if same_live_object(current, track)), None)
+            fresh = [clip for clip in self._arrangement_clips(track)
+                     if not any(same_live_object(clip, known) for known in state["known"])]
+            if index is None or not fresh:
+                raise CommandFailure("stale_target", "The recording was made but its clip is no longer on the track")
+            clip = min(fresh, key=lambda found: abs(float(found.start_time) - take["start"]))
+            path = path_of(clip)
+            extra = {"cropped": bool(take["cropped"] and path and path != take["path"])}
+            if extra["cropped"]:
+                extra["recorded_file_path"] = take["path"]
+            return self._arrangement_record(track, index, clip, file_path=path, from_beat=state["from"], new_clips=take["count"], **extra)
         def stopped():
+            if "take" in waited:                       # cropped: Live puts a new clip in its place a tick later
+                waited["settle"] += 1
+                return _WAIT_FOR_TICK if waited["settle"] < 3 else result()
             if song.is_playing:
                 return _WAIT_FOR_TICK
             waited["ticks"] += 1
@@ -5761,11 +5782,18 @@ class AbletonMCP(ControlSurface):
                 raise CommandFailure("execution_failed", "Recording stopped but no new clip is on the track: Live did not record "
                                      "(is the track's input set, and was Arrangement record still on?)")
             clip = max(fresh, key=lambda found: float(found.end_time) - float(found.start_time))
-            try:
-                path = str(clip.file_path)
-            except (AttributeError, RuntimeError):
-                path = None
-            return self._arrangement_record(track, index, clip, file_path=path, from_beat=state["from"], new_clips=len(fresh))
+            waited["take"] = {"path": path_of(clip), "start": float(clip.start_time), "count": len(fresh), "cropped": False}
+            waited["settle"] = 0
+            # Live on Windows keeps a new recording's file locked until Live closes (a save does not free it).
+            # Cropping the clip makes Live write its stretch to a file of its own, which is free at once.
+            if callable(getattr(clip, "crop", None)):
+                try:
+                    clip.crop()
+                    waited["take"]["cropped"] = True
+                    return _WAIT_FOR_TICK
+                except Exception:
+                    pass
+            return result()
         return DeferredOperation(stopped, lambda failed: self._end_recording() if failed else None, max_ticks=60)
 
     def _cmd_watch_meters(self, params):
