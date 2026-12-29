@@ -99,7 +99,7 @@ def measure_file(path, block_frames: int = BLOCK_FRAMES, silence_dbfs: float = S
         k_left = np.zeros((0, channels))
         hop_energy, k_total = [], np.zeros(channels)
         threshold = 10.0 ** (silence_dbfs / 20.0)
-        first_sound = last_sound = None
+        first_sound = last_sound = last_nonzero = None
         sample_peak, squares, clipped = 0.0, 0.0, 0
         true_peak, true_peak_frame, carry, carry_start = 0.0, 0, np.zeros((0, channels)), 0
         sums = np.zeros(5)                    # l, r, ll, rr, lr
@@ -126,6 +126,9 @@ def measure_file(path, block_frames: int = BLOCK_FRAMES, silence_dbfs: float = S
             if heard.size:
                 first_sound = position + int(heard[0]) if first_sound is None else first_sound
                 last_sound = position + int(heard[-1])
+            nonzero = np.flatnonzero(loud)
+            if nonzero.size:
+                last_nonzero = position + int(nonzero[-1])
             # loudness: K-weighted energy of each 100 ms
             xk, k_state = signal.sosfilt(sos, x, axis=0, zi=k_state)
             k_total += np.sum(np.square(xk), axis=0)
@@ -194,6 +197,7 @@ def measure_file(path, block_frames: int = BLOCK_FRAMES, silence_dbfs: float = S
         },
         "silence": {"head_s": num((frames if first_sound is None else first_sound) / float(rate), 3),
                     "tail_s": num((frames if last_sound is None else frames - 1 - last_sound) / float(rate), 3),
+                    "tail_zero_s": num((frames if last_nonzero is None else frames - 1 - last_nonzero) / float(rate), 3),
                     "threshold_dbfs": float(silence_dbfs), "all": first_sound is None},
         "clipped_samples": clipped,
     }
