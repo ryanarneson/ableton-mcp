@@ -489,6 +489,15 @@ on liveWindows()
             if dirty is true then set shown to shown & "*"
             set shown to shown & " - Ableton Live"
           end try
+          -- A file panel is titled just "Save" or "Open"; what it is for stands in its message text.
+          try
+            repeat with place in ({w} & (splitter groups of w))
+              try
+                set said to value of (first static text of place whose value of attribute "AXIdentifier" is "_messageTextField")
+                set shown to shown & " (" & said & ")"
+              end try
+            end repeat
+          end try
           set out to out & "W:" & shown & linefeed
         end repeat
       end tell
@@ -600,12 +609,37 @@ on run argv
       delay 0.3
       try
         if not frontmost then error "Live could not be brought to the front"
-        if ((name of window 1) as text) contains (item 1 of argv) then
+        set panelId to ""
+        try
+          set panelId to (value of attribute "AXIdentifier" of window 1) as text
+        end try
+        if panelId is "save-panel" or panelId is "open-panel" or ((name of window 1) as text) contains (item 1 of argv) then
           set panel to window 1
         else if exists sheet 1 of window 1 then
           set panel to sheet 1 of window 1
         else
           error "the save dialog was not found"
+        end if
+        -- The name field (a save panel has one, an open panel has none) and the default button, which
+        -- the panel keeps inside a split group.
+        set nameField to missing value
+        set okButton to missing value
+        repeat with place in ({panel} & (splitter groups of panel))
+          try
+            set nameField to (first text field of place whose value of attribute "AXIdentifier" is "saveAsNameTextField")
+          end try
+          try
+            set okButton to (first button of place whose value of attribute "AXIdentifier" is "OKButton")
+          end try
+        end repeat
+        if okButton is missing value then error "the dialog's default button was not found"
+        set goal to (item 2 of argv)
+        if nameField is missing value then
+          if goal ends with "/" then
+            set goal to goal & (item 3 of argv)
+          else
+            set goal to goal & "/" & (item 3 of argv)
+          end if
         end if
         keystroke "g" using {command down, shift down}
         delay 0.8
@@ -615,16 +649,20 @@ on run argv
           error "the dialog's Go to Folder field did not open"
         end if
         if exists text field 1 of goto then
-          set value of text field 1 of goto to (item 2 of argv)
+          set value of text field 1 of goto to goal
         else
-          set value of combo box 1 of goto to (item 2 of argv)
+          set value of combo box 1 of goto to goal
         end if
-        delay 0.4
+        delay 0.5
         key code 36
-        delay 0.8
-        set value of text field 1 of panel to (item 3 of argv)
-        delay 0.3
-        click button "Save" of panel
+        delay 1
+        if exists sheet 1 of panel then error "the dialog did not go to " & goal
+        if nameField is not missing value then
+          set value of nameField to (item 3 of argv)
+          delay 0.3
+        end if
+        if not (enabled of okButton) then error "the dialog's default button is switched off for " & goal
+        click okButton
       on error what
         set problem to "REFUSED " & what & linefeed
       end try
