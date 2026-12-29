@@ -497,6 +497,41 @@ on run argv
   return my liveWindows()
 end run
 """,
+    "probe": """
+on run argv
+  set out to ""
+  tell application "System Events"
+    if not (exists process "Live") then return "P:Live is not running"
+    tell process "Live"
+      set w to window 1
+      repeat with a in (attributes of w)
+        set n to (name of a) as text
+        if n contains "dit" or n contains "ocument" or n contains "odif" then
+          set v to "?"
+          try
+            set v to (value of a) as text
+          end try
+          set out to out & "P:window " & n & " = " & v & linefeed
+        end if
+      end repeat
+      repeat with b in (buttons of w)
+        repeat with a in (attributes of b)
+          set n to (name of a) as text
+          if n contains "dit" or n contains "odif" then
+            set v to "?"
+            try
+              set v to (value of a) as text
+            end try
+            set out to out & "P:button " & n & " = " & v & linefeed
+          end if
+        end repeat
+      end repeat
+    end tell
+  end tell
+  if out is "" then return "P:nothing found"
+  return out
+end run
+""",
     "menu": """
 on run argv
   set problem to ""
@@ -617,6 +652,11 @@ class MacDesktop:
     def look(self):
         return self._ask("look")
 
+    def probe(self):
+        """What Live's front window says about its file and unsaved changes (to find out how this Live reports them)."""
+        done = self.run([self.osascript, "-e", _MAC_SCRIPTS["probe"]], capture_output=True, text=True, timeout=60)
+        return [line[2:] for line in (done.stdout or "").split("\n") if line.startswith("P:")] or [(done.stderr or "no output").strip()[:300]]
+
     def menu(self, top, *labels):
         """Click the command under `top` in Live's menu bar that carries the first of `labels` the menu has."""
         spelled = []
@@ -651,7 +691,7 @@ def main(argv=None):
     (N is the track's number in Live, counted from 1)."""
     import argparse
     parser = argparse.ArgumentParser(prog="python -m MCP_Server.live_keys", description="Drive Live's own menus on this machine.")
-    parser.add_argument("action", choices=("look", "save") + FREEZE_ACTIONS)
+    parser.add_argument("action", choices=("look", "save", "probe") + FREEZE_ACTIONS)
     parser.add_argument("track", nargs="?", type=int, help="for freeze, unfreeze and flatten: the track's number, from 1")
     args = parser.parse_args(argv)
     try:
@@ -661,6 +701,11 @@ def main(argv=None):
             print("Live shows:" if windows else "Live is not running here (no window of it was found)")
             for number, window in enumerate(windows):
                 print("  " + window + ("   (in front)" if number == len(windows) - 1 and len(windows) > 1 else ""))
+        elif args.action == "probe":
+            if not hasattr(driver, "probe"):
+                raise Refused("probe is for the Mac driver only")
+            for line in driver.probe():
+                print(line)
         elif args.action == "save":
             print(json.dumps(save(driver)))
         else:
