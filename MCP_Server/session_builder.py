@@ -2030,19 +2030,26 @@ def exports(spec, folder):
     return {"spec": spec["name"], "complete": all(row["status"] == "ok" for row in rows), "folder": folder, "exports": rows}
 
 
-def export_files(spec, send, folder, desktop, sleep=None, exists=None, size=None, folder_exists=None, clock=None):
+def export_files(spec, send, folder, desktop, sleep=None, exists=None, size=None, folder_exists=None, clock=None, separator=None):
     """Export each file of the spec that has a stretch (from, to) and is not in
-    `folder` yet, by driving Live's export dialog with keys. The dialog's own
+    `folder` yet, by driving Live's export dialog. `separator` is the Live
+    machine's ("\\" or "/"; this machine's kind unless given). The dialog's own
     settings are used as they are. Stops at the first export Live does not
     carry out. Checking the files is the exports action."""
     import os
     from . import live_keys
+    if separator is None:
+        separator = "/" if isinstance(desktop, live_keys.MacDesktop) else "\\"
     mounted = re.match(r"^/mnt/([a-z])/(.*)$", folder or "")
-    if mounted:
-        folder = "%s:\\%s" % (mounted.group(1).upper(), mounted.group(2).replace("/", "\\"))
-    if not re.match(r"^[A-Za-z]:\\", folder or ""):
-        raise Refused(["the folder must be one Live's machine can be told, as a full Windows path (C:\\...) or under /mnt/c; got %r" % folder])
-    folder = folder.rstrip("\\")
+    if separator == "/":
+        if not re.match(r"^/[^/]", folder or ""):
+            raise Refused(["the folder must be a full path on the Mac (/Users/...); got %r" % folder])
+    else:
+        if mounted:
+            folder = "%s:\\%s" % (mounted.group(1).upper(), mounted.group(2).replace("/", "\\"))
+        if not re.match(r"^[A-Za-z]:\\", folder or ""):
+            raise Refused(["the folder must be one Live's machine can be told, as a full Windows path (C:\\...) or under /mnt/c; got %r" % folder])
+    folder = folder.rstrip(separator)
     if not any("from" in export for export in spec["exports"]):
         raise Refused(["no export of the spec has a from and to, so there is nothing to export; give each file its stretch"])
     kinds = dict(sleep=sleep or time.sleep, exists=exists, size=size, folder_exists=folder_exists, clock=clock or time.monotonic)
@@ -2051,7 +2058,7 @@ def export_files(spec, send, folder, desktop, sleep=None, exists=None, size=None
     rows, stopped = [], False
     for export in spec["exports"]:
         row = {"name": export["name"], "file": export["file"]}
-        path = "%s\\%s" % (folder, export["file"])
+        path = folder + separator + export["file"]
         if "from" not in export:
             row["status"] = "no stretch"
         elif check(path):

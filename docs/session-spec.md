@@ -388,16 +388,16 @@ ableton-mcp-session export spec.json --folder /mnt/c/Music/Out     # or C:\Music
 The tool is `export_session`; `export_audio` exports one stretch to one file, and `save_set` saves the set. For each export with a stretch whose file is not in the folder yet:
 
 1. the loop brace is put on the stretch (and put back afterwards), the Arrangement is shown;
-2. Live is brought to the front and sent three key chords: Select Loop (Ctrl+Shift+L), Export Audio/Video (Ctrl+Shift+R), Enter;
+2. Edit > Select Loop and File > Export Audio/Video are chosen from Live's menu, and the export dialog is confirmed;
 3. the file name is put straight into the save dialog (it is not typed) and the dialog's Save button pressed;
 4. the action waits until Live's export window is gone and the file is there.
 
 - **The export dialog's own settings are used as they are**: Rendered Track, sample rate, bit depth, Normalize, dither. Live remembers them from the last export, so set them once by hand. The `exports` action then tells you if a file came out at the wrong rate or depth.
 - A file that is already there is never written over; delete or move it to export again.
 - An export without `from` and `to` is yours to make (a single track's stem, for instance: the rendered track is not chosen for you).
-- Before each chord the driver checks that the window in front is Live's and is the one expected; otherwise nothing is pressed. If Live shows anything unexpected the action stops, names the window and leaves it for you. Leave the mouse and keyboard alone for the few seconds it takes to open the dialogs; while Live renders you can do what you like.
+- On Windows all of this is done by messages to Live's own windows: no keystroke is sent, Live can stay in the background, and you can go on working in another program. If Live shows anything unexpected the action stops, names the window and leaves it for you.
 - It needs Live with no other window of its own open (close plugin windows and Preferences first), and stopped.
-- Windows only so far (also when the server runs in WSL). The MCP tools are off unless the server runs with `ABLETON_MCP_KEYS=on`; the command line needs no switch.
+- Windows (also when the server runs in WSL), and the Mac through System Events: there Live is brought to the front, the program running this must be allowed under System Settings > Privacy & Security > Accessibility, and the folder is a Mac path. The Mac driver has not yet been run against Live. The MCP tools are off unless the server runs with `ABLETON_MCP_KEYS=on`; the command line needs no switch.
 
 ### What a file must be
 

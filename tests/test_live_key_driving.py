@@ -1,53 +1,72 @@
-"""Live has no call that saves or exports. Both can be done by sending Live the
-keys a person would press. Keys go to whatever window is in front, so every
-step first checks that the window it expects, one of Live's, is in front, and
-stops without pressing anything more when it is not."""
+"""Live has no call that saves or exports. Both are in its menus, and the driver
+chooses a menu command, answers a dialog and names a file by addressing Live's
+own windows, never by typing. Every step looks at what Live shows before the
+next one and stops, leaving things as they are, when that is not what the
+step expects."""
 import pytest
 
 from MCP_Server import live_keys
 
 
 class Desktop:
-    """Live's windows as the driver sees them, and what Live does with keys."""
+    """Live's windows as the driver sees them, and what Live does when addressed."""
     def __init__(self, title="Threshold* - Ableton Live 12 Suite"):
         self.windows = [title]              # the front one is last
-        self.front = True                   # is a window of Live's in front after activating it
+        self.reachable = True               # can Live's menus be reached at all
         self.sent, self.files, self.saved_as = [], {}, []
         self.opens_export, self.opens_save, self.asks_overwrite, self.render_looks = True, True, False, 2
+        self.saves, self.project_folders = True, set()
 
     def look(self):
         if len(self.windows) > 1 and self.windows[-1] == "Export Audio...":
             self.render_looks -= 1
             if self.render_looks <= 0:
                 self.windows = self.windows[:1]
-        return {"front": self.front, "windows": list(self.windows)}
+        return {"windows": list(self.windows)}
 
-    def keys(self, keys, expect):
-        """Press keys, but only while the window in front is Live's and its title begins with `expect`."""
-        if not self.front:
-            raise live_keys.Refused("Live could not be brought to the front; nothing was pressed")
-        top = self.windows[-1]
-        assert expect in top, "the keys %r were sent to %r, expecting %r" % (keys, top, expect)
-        self.sent.append(keys)
-        if keys == "^s" and len(self.windows) == 1:
+    def menu(self, top, label):
+        """Choose a command from Live's menu bar."""
+        if not self.reachable:
+            raise live_keys.Refused("Live's menus could not be reached; nothing was chosen")
+        assert len(self.windows) == 1, "%s was chosen while Live showed %r" % (label, self.windows[-1])
+        self.sent.append("%s > %s" % (top, label))
+        if label == "Save Live Set" and self.saves:
             self.windows[0] = self.windows[0].replace("* - ", " - ")
-        elif keys == "^+r" and len(self.windows) == 1 and self.opens_export:
+        elif label == "Export Audio/Video..." and self.opens_export:
             self.windows.append("Export Audio/Video")
-        elif keys == "{ENTER}" and top == "Export Audio/Video" and self.opens_save:
+        elif label == "Save Live Set As..." and self.opens_save:
+            self.windows.append("Save Live Set As:")
+        elif label == "Save a Copy..." and self.opens_save:
+            self.windows.append("Save a Copy:")
+        return self.look()
+
+    def press(self, key, expect):
+        """Enter or Escape, to the window of Live's whose title holds `expect`."""
+        top = self.windows[-1]
+        assert expect in top, "%s was sent to %r, expecting %r" % (key, top, expect)
+        self.sent.append(key)
+        if key == "enter" and top == "Export Audio/Video" and self.opens_save:
             self.windows.append("Save Audio File As:")
-        elif keys == "{ESC}" and len(self.windows) > 1:
+        elif key == "escape" and len(self.windows) > 1:
             self.windows.pop()
         return self.look()
 
     def save_as(self, path, expect):
-        """Put the file name into the save dialog and press its Save button, with no keys."""
-        assert expect in self.windows[-1], "the file name was given to %r, expecting %r" % (self.windows[-1], expect)
+        """Put the file name into the save dialog and press its Save button."""
+        top = self.windows[-1]
+        assert expect in top, "the file name was given to %r, expecting %r" % (top, expect)
         self.saved_as.append(path)
         if self.asks_overwrite:
             self.windows.append("Confirm Save As")
-        else:
+        elif "Audio" in top:
             self.files[path] = 1000
             self.windows = [self.windows[0], "Export Audio..."]
+        else:
+            # Live puts a set saved outside a project into a new "<name> Project" folder.
+            folder, name = path.rsplit("\\", 1)
+            landed = path if folder in self.project_folders else "%s\\%s Project\\%s" % (folder, name[:-4], name)
+            self.files[landed] = 2000
+            self.windows = [self.windows[0] if "Copy" in top else name[:-4] + " - Ableton Live 12 Suite"]
         return self.look()
 
 
@@ -69,6 +88,8 @@ class Live:
             return dict(self.loop, was=was)
         if command == "switch_to_arrangement_view":
             return {"view": "Arranger"}
+        if command == "select_track":
+            return {"track_index": 3, "track_type": "track", "name": "Drone"}
         raise AssertionError(command)
 
 
@@ -98,10 +119,10 @@ def export(desktop, live, path=PATH, start=24.0, length=96.0, **more):
 
 # ── save ─────────────────────────────────────────────────────────────────────
 
-def test_saving_presses_ctrl_s_and_sees_the_star_go():
+def test_saving_chooses_save_and_sees_the_star_go():
     desktop = Desktop()
     result = live_keys.save(desktop, sleep=lambda seconds: None)
-    assert desktop.sent == ["^s"] and result == {"saved": True, "set": "Threshold"}
+    assert desktop.sent == ["File > Save Live Set"] and result == {"saved": True, "set": "Threshold"}
 
 
 def test_a_set_with_nothing_to_save_is_left_alone():
@@ -110,18 +131,19 @@ def test_a_set_with_nothing_to_save_is_left_alone():
     assert desktop.sent == []
 
 
-def test_a_set_that_was_never_saved_is_refused_because_ctrl_s_would_open_a_dialog():
+def test_a_set_that_was_never_saved_is_refused_because_save_would_open_a_dialog():
     desktop = Desktop("Untitled* - Ableton Live 12 Suite")
-    with pytest.raises(live_keys.Refused, match="never been saved"):
+    with pytest.raises(live_keys.Refused, match="never been saved.*path"):
         live_keys.save(desktop, sleep=lambda seconds: None)
     assert desktop.sent == []
 
 
 @pytest.mark.parametrize("windows, said", [
     (["Threshold* - Ableton Live 12 Suite", "Preferences"], "Preferences"),
+    (["Threshold* - Ableton Live 12 Suite", live_keys.MESSAGE_BOX], "a message"),
     ([], "not running"),
 ])
-def test_nothing_is_pressed_when_live_is_not_showing_its_main_window_alone(windows, said):
+def test_nothing_is_chosen_when_live_is_not_showing_its_main_window_alone(windows, said):
     desktop = Desktop()
     desktop.windows = windows
     with pytest.raises(live_keys.Refused, match=said):
@@ -131,7 +153,7 @@ def test_nothing_is_pressed_when_live_is_not_showing_its_main_window_alone(windo
 
 def test_a_save_that_does_not_take_is_said():
     desktop = Desktop()
-    desktop.keys = lambda keys, expect: desktop.sent.append(keys) or desktop.look()        # Live ignores the key
+    desktop.saves = False                           # Live ignores the command
     with pytest.raises(live_keys.Refused, match="still shows unsaved"):
         live_keys.save(desktop, sleep=lambda seconds: None)
 
@@ -141,7 +163,7 @@ def test_a_save_that_does_not_take_is_said():
 def test_an_export_marks_the_stretch_with_the_loop_and_drives_the_dialogs(rig):
     desktop, live = rig
     result = export(desktop, live)
-    assert desktop.sent == ["^+l", "^+r", "{ENTER}"] and desktop.saved_as == [PATH]      # the file name is never typed
+    assert desktop.sent == ["Edit > Select Loop", "File > Export Audio/Video...", "enter"] and desktop.saved_as == [PATH]
     assert result == {"exported": True, "file": PATH, "bytes": 1000, "from_beat": 24.0, "length_beats": 96.0}
     assert ("set_arrangement_loop", {"start": 24.0, "length": 96.0}) in live.sent
     assert [command for command, _ in live.sent].index("switch_to_arrangement_view") < len(live.sent)
@@ -192,7 +214,7 @@ def test_when_the_export_dialog_does_not_open_nothing_more_is_pressed_and_the_lo
     desktop.opens_export = False
     with pytest.raises(live_keys.Refused, match="export dialog did not open"):
         export(desktop, live)
-    assert desktop.sent == ["^+l", "^+r"] and live.loop["loop_start"] == 8.0
+    assert desktop.sent == ["Edit > Select Loop", "File > Export Audio/Video..."] and live.loop["loop_start"] == 8.0
 
 
 def test_when_the_save_dialog_does_not_open_the_export_dialog_is_closed_again(rig):
@@ -200,7 +222,7 @@ def test_when_the_save_dialog_does_not_open_the_export_dialog_is_closed_again(ri
     desktop.opens_save = False
     with pytest.raises(live_keys.Refused, match="save dialog did not open"):
         export(desktop, live)
-    assert desktop.sent == ["^+l", "^+r", "{ENTER}", "{ESC}"] and desktop.windows == ["Threshold* - Ableton Live 12 Suite"]
+    assert desktop.sent[-2:] == ["enter", "escape"] and desktop.windows == ["Threshold* - Ableton Live 12 Suite"]
 
 
 def test_a_dialog_nobody_expected_is_left_for_the_user_and_named(rig):
@@ -208,7 +230,7 @@ def test_a_dialog_nobody_expected_is_left_for_the_user_and_named(rig):
     desktop.asks_overwrite = True
     with pytest.raises(live_keys.Refused, match="Confirm Save As"):
         export(desktop, live)
-    assert desktop.sent[-1] == "{ENTER}" and "Confirm Save As" in desktop.windows      # nothing pressed after it showed
+    assert desktop.sent[-1] == "enter" and "Confirm Save As" in desktop.windows        # nothing done after it showed
 
 
 def test_an_export_that_never_finishes_is_said(rig):
@@ -218,10 +240,10 @@ def test_an_export_that_never_finishes_is_said(rig):
         export(desktop, live, timeout_s=3)
 
 
-def test_live_behind_another_window_means_nothing_is_pressed(rig):
+def test_when_live_cannot_be_reached_nothing_is_chosen_and_the_loop_goes_back(rig):
     desktop, live = rig
-    desktop.front = False
-    with pytest.raises(live_keys.Refused, match="front"):
+    desktop.reachable = False
+    with pytest.raises(live_keys.Refused, match="could not be reached"):
         export(desktop, live)
     assert desktop.sent == [] and live.loop["loop_start"] == 8.0
 
@@ -236,6 +258,82 @@ def test_the_wait_for_an_export_is_measured_on_the_clock_not_in_looks(rig):
     assert export(desktop2, live2, timeout_s=60)["exported"]
 
 
-def test_a_machine_without_a_key_driver_says_so():
-    with pytest.raises(live_keys.Refused, match="Windows"):
+def test_a_machine_without_a_driver_says_so():
+    with pytest.raises(live_keys.Refused, match="Windows and the Mac"):
         live_keys.desktop(find=lambda program: None)
+
+
+def test_the_driver_is_chosen_by_what_the_machine_has():
+    assert isinstance(live_keys.desktop(find=lambda program: "/x/" + program if program == "powershell.exe" else None), live_keys.WindowsDesktop)
+    assert isinstance(live_keys.desktop(find=lambda program: "/usr/bin/osascript" if program == "osascript" else None), live_keys.MacDesktop)
+
+
+# ── save as, save a copy ─────────────────────────────────────────────────────
+
+SET = "C:\\Music\\Threshold\\Threshold v2.als"
+
+
+def save_as(desktop, path=SET, **more):
+    return live_keys.save_as(desktop, path, sleep=lambda seconds: None, exists=lambda found: found in desktop.files,
+                             folder_exists=lambda folder: folder == "C:\\Music\\Threshold",
+                             is_project=lambda folder: folder in desktop.project_folders, **more)
+
+
+def test_save_as_names_the_file_in_the_dialog_and_sees_the_set_take_the_name():
+    desktop = Desktop()
+    desktop.project_folders.add("C:\\Music\\Threshold")
+    result = save_as(desktop)
+    assert desktop.sent == ["File > Save Live Set As..."] and desktop.saved_as == [SET]
+    assert result == {"saved": True, "set": "Threshold v2", "file": SET, "copy": False}
+
+
+def test_outside_a_project_live_makes_a_project_folder_and_the_result_says_where_the_set_went():
+    desktop = Desktop()
+    assert save_as(desktop)["file"] == "C:\\Music\\Threshold\\Threshold v2 Project\\Threshold v2.als"
+
+
+def test_a_copy_leaves_the_open_set_as_it_is():
+    desktop = Desktop()
+    desktop.project_folders.add("C:\\Music\\Threshold")
+    result = save_as(desktop, copy=True)
+    assert desktop.sent == ["File > Save a Copy..."] and desktop.windows == ["Threshold* - Ableton Live 12 Suite"]
+    assert result == {"saved": True, "set": "Threshold", "file": SET, "copy": True}
+
+
+def test_a_set_that_was_never_saved_can_be_saved_under_a_name():
+    desktop = Desktop("Untitled* - Ableton Live 12 Suite")
+    assert save_as(desktop)["set"] == "Threshold v2"
+
+
+@pytest.mark.parametrize("path, said", [
+    ("Threshold v2.als", "full path"), ("C:\\Music\\Threshold\\v2.wav", ".als"), ("C:\\Nowhere\\v2.als", "folder"),
+])
+def test_a_set_must_be_a_new_als_in_a_folder_that_exists(path, said):
+    desktop = Desktop()
+    with pytest.raises(live_keys.Refused, match=said):
+        save_as(desktop, path=path)
+    assert desktop.sent == []
+
+
+@pytest.mark.parametrize("there", [SET, "C:\\Music\\Threshold\\Threshold v2 Project\\Threshold v2.als"])
+def test_a_set_that_is_already_there_is_not_written_over(there):
+    desktop = Desktop()
+    desktop.files[there] = 5
+    with pytest.raises(live_keys.Refused, match="already"):
+        save_as(desktop)
+    assert desktop.sent == []
+
+
+def test_when_the_set_dialog_does_not_open_nothing_more_is_done():
+    desktop = Desktop()
+    desktop.opens_save = False
+    with pytest.raises(live_keys.Refused, match="dialog did not open"):
+        save_as(desktop)
+    assert desktop.saved_as == []
+
+
+def test_a_question_from_live_about_the_set_is_left_for_the_user():
+    desktop = Desktop()
+    desktop.asks_overwrite = True
+    with pytest.raises(live_keys.Refused, match="Confirm Save As"):
+        save_as(desktop)

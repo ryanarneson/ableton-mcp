@@ -115,6 +115,7 @@ INTEGRATION_COMMANDS = {
     "get_transport": ("_cmd_get_transport", False),
     "set_song_settings": ("_cmd_set_song_settings", True),
     "set_arrangement_loop": ("_cmd_set_arrangement_loop", True),
+    "select_track": ("_cmd_select_track", True),
     "jump_to_cue": ("_cmd_jump_to_cue", True),
     "stop_all_clips": ("_cmd_stop_all_clips", True),
 
@@ -2265,6 +2266,42 @@ class AbletonMCP(ControlSurface):
         if "on" in params: changes.append((song, "loop", params["on"]))
         return self._transaction(changes, lambda: {"loop": bool(song.loop), "loop_start": float(song.loop_start),
                                                    "loop_length": float(song.loop_length), "was": was})
+
+    def _cmd_select_track(self, params):
+        """Select a track, as Live's own commands (Freeze Track, Bounce Track in Place) act on the selected one.
+        Says which was selected before. With no track given: only reports the selected track."""
+        if set(params) - {"track_index", "track_type", "target_id", "expected_track_name", "view"}:
+            raise ValueError("Unknown selection field")
+        names = {"session": "Session", "arrangement": "Arranger"}
+        if "view" in params and params["view"] not in names:
+            raise ValueError("view must be session or arrangement")
+        view = self._song.view
+        def place(track):
+            for kind in ("track", "return", "master"):
+                for index, found in enumerate(self._track_list(kind)):
+                    if same_live_object(found, track):
+                        return {"track_type": kind, "track_index": index, "name": str(found.name)}
+            return None
+        before = place(view.selected_track)
+        if "track_index" not in params and "track_type" not in params:
+            if before is None:
+                raise ValueError("No track is selected")
+            track, result = view.selected_track, dict(before)
+        else:
+            track, kind, index = self._resolve_track(params, False)
+            view.selected_track = track
+            if not same_live_object(view.selected_track, track):
+                raise CommandFailure("not_applied", "Live did not select the track")
+            result = {"track_type": kind, "track_index": index, "name": str(track.name), "was": before}
+        if "view" in params:
+            window = self.application().view
+            result["view_was"] = "session" if window.is_view_visible("Session") else "arrangement"
+            window.show_view(names[params["view"]])
+            window.focus_view(names[params["view"]])
+            result["view"] = params["view"]
+        result.update(target_id=self._identity_for(track), is_frozen=bool(getattr(track, "is_frozen", False)),
+                      can_be_frozen=bool(getattr(track, "can_be_frozen", False)))
+        return result
 
     def _cmd_jump_to_cue(self, params):
         cues = self._song.cue_points

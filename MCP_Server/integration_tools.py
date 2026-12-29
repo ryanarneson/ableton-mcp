@@ -49,12 +49,14 @@ ExpectedClass = Annotated[Optional[str], Field(description="Optional extra check
 # Tools that are carried out by this server through many script commands,
 # rather than being one script command of the same name.
 SERVER_SIDE_TOOLS = frozenset(("audit_session", "build_session", "measure_levels", "stage_levels", "stage_loudness",
-                              "save_set", "export_audio", "export_session",
+                              "save_set", "export_audio", "export_session", "freeze_track",
                               "measure_audio_file", "check_audio_file", "compare_audio_files", "check_exports", "capture_audio",
                               "prepare_audio_file", "check_file_names", "licence_log", "vital_patch"))
 
-KEYS_NOTE = ("Keys go to the Live machine's desktop: Live is brought to the front and nothing is pressed unless the window in front "
-             "is Live's and the one expected. Windows only so far, and off unless the MCP server runs with ABLETON_MCP_KEYS=on.")
+KEYS_NOTE = ("This drives Live's own menus and dialogs on the Live machine, which the MCP server must run on: on Windows by "
+             "window messages (no keystrokes, Live may stay in the background), on the Mac through System Events (Live comes "
+             "to the front; the driver there is new and not yet proven). No text is ever typed. Off unless the MCP server "
+             "runs with ABLETON_MCP_KEYS=on.")
 
 # prepare_audio_file: the function in ears.prepare, what it reads, and the fields that go with it (the first ones are needed).
 PREPARE_ACTIONS = {
@@ -294,11 +296,24 @@ DESCRIPTIONS = {
         "A level that does not follow its gain is reported, not chased. audit_session and build_session do not "
         "measure levels."),
     "save_set": (
-        "Save the open Live set, by sending Live the save key (Live has no call that saves). " + KEYS_NOTE + " Refuses a set that "
-        "has never been saved (the key would open a dialog) and any moment when Live shows a window besides its main one. "
-        "Returns saved and the set's name; unchanged when there was nothing to save."),
+        "Save the open Live set (Live has no call that saves). " + KEYS_NOTE + " With no path: File > Save, refused for a set "
+        "that has never been saved. With path (a full path on the Live machine ending in .als, never an existing file): "
+        "Save As, after which the open set is the new one; with copy=true: Save a Copy, which leaves the open set as it "
+        "is. Live puts a set saved outside a project folder into a new '<name> Project' folder there; file in the result "
+        "says where it went. Refuses any moment when Live shows a window besides its main one. Returns saved and the "
+        "set's name; unchanged when there was nothing to save."),
+    "freeze_track": (
+        "Freeze, unfreeze or flatten a track (Live has no call for it). " + KEYS_NOTE + " action freeze and unfreeze choose "
+        "Edit > Freeze Track; flatten chooses Edit > Bounce Track in Place (Live 12.2 and later), which renders the track "
+        "to audio and removes its devices: a MIDI track becomes an audio track with a new target_id, returned. Undo in "
+        "Live takes a flatten back. The track is selected in the Session view for the command (in the Arrangement Live "
+        "applies it to the time selection, which can span every track) and selection and view are put back. Refuses "
+        "while Live plays, a track Live cannot freeze (a group, a return, the master, a track monitoring its input), and "
+        "a flatten of a track with no devices. The call lasts as long as the render (a 40-minute track took under three "
+        "minutes); timeout_s is how long to wait, 900 unless given. If Live answers with a message box it is left for "
+        "the user to read and the track stays selected."),
     "export_audio": (
-        "Export a stretch of the Arrangement to a new WAV file, by driving Live's export dialog with keys (Live has no call "
+        "Export a stretch of the Arrangement to a new WAV file, by driving Live's export dialog (Live has no call "
         "that exports). " + KEYS_NOTE + " Give path as a full path on the Live machine (C:\\...\\name.wav; never an existing "
         "file), start and length in beats. The stretch is marked with the loop brace, which is put back; the dialog's own "
         "settings (rendered track, sample rate, bit depth, normalise) are used as they were last left, so set them once by "
@@ -913,16 +928,47 @@ def register_tools(mcp, get_connection):
     async def with_keys(work) -> str:
         from . import live_keys
         if os.environ.get("ABLETON_MCP_KEYS", "").strip().lower() not in ("on", "1", "true", "yes"):
-            raise ToolError("Saving and exporting press keys on the Live machine's desktop, which is off by default. To allow it, "
-                            "run the MCP server with ABLETON_MCP_KEYS=on. Nothing was pressed.")
+            raise ToolError("This drives Live's menus and dialogs on the Live machine's desktop, which is off by default. To allow "
+                            "it, run the MCP server with ABLETON_MCP_KEYS=on. Nothing was done.")
         try:
             return json.dumps(await asyncio.to_thread(work, live_keys, live_keys.desktop()), allow_nan=False)
         except live_keys.Refused as error:
             raise ToolError(str(error)) from None
 
     @tool
-    async def save_set() -> str:
-        return await with_keys(lambda live_keys, desktop: live_keys.save(desktop))
+    async def save_set(
+        path: Annotated[Optional[str], Field(description="Save As: the new set as a full path on the Live machine ending in .als. Omit to save in place.")] = None,
+        copy: Annotated[Optional[bool], Field(description="With path: true saves a copy and leaves the open set as it is.")] = None,
+    ) -> str:
+        if path is None and copy:
+            raise ToolError("copy needs a path to save the copy under. Nothing was done.")
+        if path is None:
+            return await with_keys(lambda live_keys, desktop: live_keys.save(desktop))
+        return await with_keys(lambda live_keys, desktop: live_keys.save_as(desktop, path, copy=bool(copy)))
+
+    @tool
+    async def freeze_track(
+        track_index: Annotated[int, Field(description="The track, by its index among the regular tracks.")],
+        action: Annotated[Literal["freeze", "unfreeze", "flatten"], Field(description="flatten renders the track to audio in place and removes its devices.")],
+        target_id: Annotated[Optional[str], Field(description="The track's identity token; when given, another track at that index is refused.")] = None,
+        timeout_s: Annotated[Optional[float], Field(description="How long to wait for the render, in seconds. 900 unless given.")] = None,
+    ) -> str:
+        from .script_handshake import require_capability
+        missing = require_capability("select_track")
+        if missing:
+            raise ToolError(missing)
+        connection = get_connection()
+        track = {"track_index": track_index}
+        if target_id is not None:
+            track["target_id"] = target_id
+        def work(live_keys, desktop):
+            try:
+                return live_keys.freeze(desktop, connection.send_command, track, action, timeout_s=900.0 if timeout_s is None else float(timeout_s))
+            except live_keys.Refused:
+                raise
+            except Exception as error:
+                raise live_keys.Refused(str(error))
+        return await with_keys(work)
 
     @tool
     async def export_audio(
