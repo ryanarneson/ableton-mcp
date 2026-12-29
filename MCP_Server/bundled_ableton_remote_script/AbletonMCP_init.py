@@ -49,7 +49,7 @@ EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.16.0"
+SCRIPT_VERSION = "1.16.1"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -624,7 +624,10 @@ class _PresetRack(object):
         if not path:
             self.devices.append({"path": [], "node": shell, "rack": self, "owner": self})      # its own selector and switch
         for chain_index, branch in enumerate((node.child("BranchPresets") or _PresetNode("", {}, 0, None)).children):
-            self.chains.append({"index": chain_index, "name": branch.value("Name", "")})
+            zone = branch.child("BranchSelectorRange")
+            self.chains.append({"index": chain_index, "name": _xml_plain(branch.value("Name", "")),
+                                "zone": None if zone is None else [int(_preset_number(zone.value("Min")) or 0),
+                                                                   int(_preset_number(zone.value("Max")) or 0)]})
             for device_index, preset in enumerate((branch.child("DevicePresets") or _PresetNode("", {}, 0, None)).children):
                 place = self.path + [chain_index, device_index]
                 if preset.tag == "GroupDevicePreset":
@@ -746,6 +749,80 @@ def describe_rack_preset(text):
     return {"kind": rack.kind, "name": rack.shell.value("UserName", ""), "live_version": top.attributes.get("Creator", ""),
             "chains": rack.chains, "devices": devices, "macros": macros_of(rack), "variations": _preset_variations(rack),
             "visible_macros": int(_preset_number(rack.shell.value("NumVisibleMacroControls", "8")) or 8)}
+
+
+def arrange_rack_preset(text, chains, pieces=None):
+    """The preset with its chains replaced by the given list. Each is {chain:
+    index of the chain to take, preset?: key in pieces of another rack preset to
+    take it from, name?, zone?: n or [low, high] on the chain selector, empty?:
+    true drops its devices}. A chain may be taken more than once."""
+    if not isinstance(chains, list) or not chains:
+        raise ValueError("chains must list at least one chain")
+    pieces = pieces or {}
+    def opened(document):
+        doc_lines = document.split("\n")
+        top = _preset_tree(doc_lines).child("Ableton")
+        holder = top.child("GroupDevicePreset") if top is not None else None
+        if holder is None:
+            raise ValueError("This file is not a rack preset")
+        rack = _PresetRack(holder, [])
+        return doc_lines, holder.child("BranchPresets"), rack.kind
+    lines, own, kind = opened(text)
+    if own is None:
+        raise ValueError("This preset has no place for chains")
+    tabs = lambda line: len(line) - len(line.lstrip("\t"))
+    end = "\r" if lines[own.start].endswith("\r") else ""
+    depth = tabs(lines[own.start]) + 1
+    sources, out = {None: (lines, own, kind)}, []
+    for place, chain in enumerate(chains):
+        if not isinstance(chain, dict) or set(chain) - {"chain", "preset", "name", "zone", "empty"}:
+            raise ValueError("A chain is {chain, preset, name, zone, empty}")
+        key = chain.get("preset")
+        if key is not None and key not in sources:
+            if key not in pieces:
+                raise ValueError("There is no preset %r to take a chain from" % (key,))
+            sources[key] = opened(pieces[key])
+        source, holder, source_kind = sources[key]
+        if source_kind != kind:
+            raise ValueError("A chain of an %s rack cannot go into an %s rack" % (source_kind, kind))
+        index, found = chain.get("chain"), (holder.children if holder is not None else [])
+        if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(found):
+            raise ValueError("chain must be 0 to %d for that preset" % (len(found) - 1))
+        branch = found[index]
+        block, edits = source[branch.start:branch.end + 1], []
+        pad = lambda node: source[node.start][:tabs(source[node.start])]
+        block[0] = re.sub(r'Id="\d+"', 'Id="%d"' % place, block[0], count=1)
+        if "name" in chain:
+            name, node = chain["name"], branch.child("Name")
+            if not isinstance(name, str) or not name.strip() or len(name) > 64 or node is None:
+                raise ValueError("A chain's name must be 1 to 64 characters")
+            edits.append((node.start, node.end, [pad(node) + '<Name Value="%s" />' % _xml_text(name) + end]))
+        if "zone" in chain:
+            zone = chain["zone"]
+            zone = [zone, zone] if not isinstance(zone, list) else zone
+            if (len(zone) != 2 or any(isinstance(n, bool) or not isinstance(n, int) or not 0 <= n <= 127 for n in zone) or zone[0] > zone[1]):
+                raise ValueError("A chain's zone is a selector value 0 to 127, or [low, high]")
+            span = branch.child("BranchSelectorRange")
+            if span is None or any(span.child(tag) is None for tag in ("Min", "Max", "CrossfadeMin", "CrossfadeMax")):
+                raise ValueError("That chain has no selector zone to set")
+            for tag, value in (("Min", zone[0]), ("Max", zone[1]), ("CrossfadeMin", zone[0]), ("CrossfadeMax", zone[1])):
+                node = span.child(tag)
+                edits.append((node.start, node.end, [pad(node) + '<%s Value="%d" />' % (tag, value) + end]))
+        if "empty" in chain:
+            if not isinstance(chain["empty"], bool):
+                raise ValueError("empty must be true or false")
+            node = branch.child("DevicePresets")
+            if chain["empty"] and node is not None:
+                edits.append((node.start, node.end, [pad(node) + "<DevicePresets />" + end]))
+        for first, last, new in sorted(edits, key=lambda item: -item[0]):
+            block[first - branch.start:last - branch.start + 1] = new
+        shift = depth - tabs(block[0])
+        if shift:
+            block = [("\t" * shift + line) if shift > 0 else line[min(-shift, tabs(line)):] for line in block]
+        out += block
+    pad = lines[own.start][:tabs(lines[own.start])]
+    lines[own.start:own.end + 1] = [pad + "<BranchPresets>" + end] + out + [pad + "</BranchPresets>" + end]
+    return "\n".join(lines)
 
 
 def _preset_variations(rack):
@@ -5332,7 +5409,7 @@ class AbletonMCP(ControlSurface):
         action = params.get("action")
         if action not in ("read", "write"):
             raise ValueError("action must be read or write")
-        if set(params) - ({"action", "source"} | ({"name", "macros", "variations", "replace"} if action == "write" else set())):
+        if set(params) - ({"action", "source"} | ({"name", "macros", "variations", "chains", "replace"} if action == "write" else set())):
             raise ValueError("Unknown rack preset field")
         if action == "write":
             name = params.get("name")
@@ -5341,24 +5418,39 @@ class AbletonMCP(ControlSurface):
                 raise ValueError("name must be a plain file name of 1 to 120 characters, without the .adg")
             if not isinstance(params.get("replace", False), bool):
                 raise ValueError("replace must be true or false")
-        source, parts = self._preset_file(params.get("source"), True)
-        if os.path.getsize(source) > RACK_PRESET_MAX_BYTES:
-            raise ValueError("That preset is too large to read here")
-        try:
-            handle = gzip.open(source, "rb")
+        def text_of(relative):
+            path, parts = self._preset_file(relative, True)
+            if os.path.getsize(path) > RACK_PRESET_MAX_BYTES:
+                raise ValueError("That preset is too large to read here")
             try:
-                text = handle.read(RACK_PRESET_MAX_BYTES * 16).decode("utf-8")
-            finally:
-                handle.close()
-        except (IOError, OSError, EOFError, UnicodeDecodeError) as error:
-            raise ValueError("%s cannot be read as a preset: %s" % (params["source"], error))
+                handle = gzip.open(path, "rb")
+                try:
+                    return path, parts, handle.read(RACK_PRESET_MAX_BYTES * 16).decode("utf-8")
+                finally:
+                    handle.close()
+            except (IOError, OSError, EOFError, UnicodeDecodeError) as error:
+                raise ValueError("%s cannot be read as a preset: %s" % (relative, error))
+        source, parts, text = text_of(params.get("source"))
         if action == "read":
             return describe_rack_preset(text)
         relative = "/".join(parts[:-1] + [name + ".adg"])
         target, _ = self._preset_file(relative, False)
         if os.path.normcase(target) == os.path.normcase(source):
             raise ValueError("The new preset would be written over its own source; give it another name")
-        mapped = map_rack_preset(text, params.get("macros"), params.get("variations"))
+        chains, mapped = params.get("chains"), text
+        if chains is not None:
+            if not isinstance(chains, list) or len(chains) > 128:
+                raise ValueError("chains must be a list of at most 128 chains")
+            pieces = {}
+            for chain in chains:
+                if isinstance(chain, dict) and chain.get("preset") is not None and not isinstance(chain["preset"], dict):
+                    if chain["preset"] not in pieces:
+                        if len(pieces) >= 16:
+                            raise ValueError("Chains can be taken from at most 16 other presets at once")
+                        pieces[chain["preset"]] = text_of(chain["preset"])[2]
+            mapped = arrange_rack_preset(text, chains, pieces)
+        if chains is None or params.get("macros") or params.get("variations"):
+            mapped = map_rack_preset(mapped, params.get("macros"), params.get("variations"))
         described = describe_rack_preset(mapped)              # it must still read as a preset
         if os.path.exists(target) and not params.get("replace", False):
             raise ValueError("%s already exists; pass replace to write over it" % relative)
@@ -5374,7 +5466,7 @@ class AbletonMCP(ControlSurface):
         os.rename(partial, target)
         return {"path": relative, "file_name": name + ".adg", "browser_path": "user_library/" + "/".join(parts[:-1]), "kind": described["kind"],
                 "macros": [macro for macro in described["macros"] if macro["targets"]], "visible_macros": described["visible_macros"],
-                "variations": described["variations"]}
+                "variations": described["variations"], "chains": described["chains"]}
 
     # ── Meters ────────────────────────────────────────────────────────────────
 

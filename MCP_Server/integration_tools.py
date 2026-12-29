@@ -114,7 +114,12 @@ DESCRIPTIONS = {
         "inside takes rack: that rack's path. variations writes the rack's named macro variations, replacing "
         "any there: each is {name, values: [{macro, value}]} with value the macro's own 0 to 127, not the "
         "mapped parameter's units (to find the macro value for a unit, load the rack and set the macro by "
-        "display_value). The source is never changed and an existing file is replaced "
+        "display_value). chains gives the new rack's whole chain list, built from saved chains: each is {chain: the "
+        "index of the chain to take, preset: another rack preset in the User Library to take it from (left out: "
+        "the source), name, zone: its place on the chain selector as n or [low, high], empty: true to drop its "
+        "devices}. A chain can be taken any number of times, which is how one saved synth patch becomes several "
+        "chains and how a chain holding another plugin is put in; both racks must be of one kind (instrument "
+        "with instrument). chains is applied first, so macro paths count the new chains. The source is never changed and an existing file is replaced "
         "only with replace. The result gives browser_path and file_name: Live's browser shows the new file a "
         "few seconds later; load it with load_instrument_or_effect, then move each macro to its ends with "
         "set_device_parameter_value and read the display to confirm the mapping. A mapped parameter follows "
@@ -745,8 +750,12 @@ def register_tools(mcp, get_connection):
         replace: Annotated[Optional[bool], Field(description="With write: true replaces a file of that name.")] = None,
         variations: Annotated[Optional[list[dict[str, Any]]], Field(
             description="With write: the rack's whole list of macro variations, [{\"name\": text, \"values\": [{\"macro\": 0-15, \"value\": 0-127}]}].")] = None,
+        chains: Annotated[Optional[list[dict[str, Any]]], Field(
+            description="With write: the new rack's chains in order, [{\"chain\": index to take, \"preset\": another saved rack to take it from, "
+                        "\"name\": text, \"zone\": n or [low, high], \"empty\": true}]. Macro paths then count these chains.")] = None,
     ) -> str:
-        return await send("rack_preset", action=action, source=source, name=name, macros=macros, replace=replace, variations=variations)
+        return await send("rack_preset", action=action, source=source, name=name, macros=macros, replace=replace, variations=variations,
+                          chains=chains)
 
     # ── clip properties ──────────────────────────────────────────────────────
     @tool

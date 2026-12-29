@@ -178,14 +178,36 @@ class _Check:
 _FILE_NAME = re.compile(r'[^\\/:*?"<>|\x00-\x1f]{1,120}')
 
 
+def _saved_rack(path):
+    return bool(re.fullmatch(r"Presets/.+\.adg", path)) and ".." not in path.split("/") and ":" not in path and "\\" not in path
+
+
 def _check_rack(check, device, where):
     """A rack built from one the user saved: {rack, name, macros, variations, parameters}."""
-    if not check.keys(device, where, ("rack", "name", "macros", "variations", "parameters"), ("rack", "name", "macros")):
+    if not check.keys(device, where, ("rack", "name", "macros", "variations", "parameters", "chains"), ("rack", "name", "macros")):
         return
+    for number, chain in check.items(device.get("chains", []), where + ".chains"):
+        place = "%s.chains[%d]" % (where, number)
+        if not check.keys(chain, place, ("chain", "preset", "name", "zone", "empty"), ("chain",)):
+            continue
+        if "chain" in chain:
+            check.number(chain["chain"], place + ".chain", 0, 127)
+        if "preset" in chain and check.text(chain["preset"], place + ".preset") and not _saved_rack(chain["preset"]):
+            check.bad(place + ".preset", "must be a saved rack in Live's User Library, as Presets/.../name.adg")
+        if "name" in chain:
+            check.text(chain["name"], place + ".name")
+        zone = chain.get("zone")
+        if "zone" in chain and not (isinstance(zone, int) and not isinstance(zone, bool) and 0 <= zone <= 127) and not (
+                isinstance(zone, list) and len(zone) == 2 and all(isinstance(n, int) and not isinstance(n, bool) and 0 <= n <= 127 for n in zone)
+                and zone[0] <= zone[1]):
+            check.bad(place + ".zone", "must be a chain selector value 0 to 127, or [low, high]")
+        if not isinstance(chain.get("empty", False), bool):
+            check.bad(place + ".empty", "must be true or false")
+    if "chains" in device and isinstance(device["chains"], list) and not device["chains"]:
+        check.bad(where + ".chains", "must list at least one chain")
     source = device.get("rack")
     if "rack" in device and check.text(source, where + ".rack"):
-        if (not re.fullmatch(r"Presets/.+\.adg", source) or source.startswith("/") or ".." in source.split("/")
-                or ":" in source or "\\" in source):
+        if not _saved_rack(source):
             check.bad(where + ".rack", "must be a saved rack in Live's User Library, as Presets/.../name.adg")
     name = device.get("name")
     if "name" in device and check.text(name, where + ".name"):
@@ -1110,6 +1132,8 @@ def _load_rack(live, fix, sleep, notes):
     direct = all(not isinstance(value, str) for variation in variations for value in variation["macros"].values())
     def write(found=None):
         fields = {"action": "write", "source": rack["rack"], "name": rack["name"], "macros": rack["macros"], "replace": True}
+        if rack.get("chains"):
+            fields["chains"] = rack["chains"]
         if found:
             fields["variations"] = [{"name": variation["name"], "values": [{"macro": index_of[key], "value": value}
                                                                              for key, value in values.items()]}
@@ -1208,11 +1232,11 @@ def _apply(live, diffs, applied, uris, size, sleep=None, notes=None):
 
 def _missing_racks(spec, state, live):
     """A problem for each saved rack that a rack still to be loaded is built from and that cannot be read."""
-    sources = [diff.fix[1]["rack"]["rack"] for diff in differences(spec, state)
-               if isinstance(diff.fix, tuple) and diff.fix[0] == "load_rack"]
+    racks = [diff.fix[1]["rack"] for diff in differences(spec, state) if isinstance(diff.fix, tuple) and diff.fix[0] == "load_rack"]
     for section, track, _ in _wanted_tracks(spec):
         if state["detail"].get((section, track["name"])) is None:
-            sources += [device["rack"] for device in track.get("devices", []) if "rack" in device]
+            racks += [device for device in track.get("devices", []) if "rack" in device]
+    sources = [path for rack in racks for path in [rack["rack"]] + [chain["preset"] for chain in rack.get("chains", []) if "preset" in chain]]
     sources = list(dict.fromkeys(sources))
     answers = live.read([("rack_preset", {"action": "read", "source": source}) for source in sources]) if sources else []
     return ["saved rack '%s' cannot be used: %s" % (source, answer["error"]) for source, answer in zip(sources, answers) if "error" in answer]
