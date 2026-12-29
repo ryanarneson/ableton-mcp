@@ -15,6 +15,7 @@ import argparse
 import json
 import math
 import re
+import time
 import sys
 
 BATCH = 32
@@ -174,11 +175,79 @@ class _Check:
         return list(enumerate(value))
 
 
+_FILE_NAME = re.compile(r'[^\\/:*?"<>|\x00-\x1f]{1,120}')
+
+
+def _check_rack(check, device, where):
+    """A rack built from one the user saved: {rack, name, macros, variations, parameters}."""
+    if not check.keys(device, where, ("rack", "name", "macros", "variations", "parameters"), ("rack", "name", "macros")):
+        return
+    source = device.get("rack")
+    if "rack" in device and check.text(source, where + ".rack"):
+        if (not re.fullmatch(r"Presets/.+\.adg", source) or source.startswith("/") or ".." in source.split("/")
+                or ":" in source or "\\" in source):
+            check.bad(where + ".rack", "must be a saved rack in Live's User Library, as Presets/.../name.adg")
+    name = device.get("name")
+    if "name" in device and check.text(name, where + ".name"):
+        if not _FILE_NAME.fullmatch(name) or name.strip(" .") != name:
+            check.bad(where + ".name", "is also the new preset's file name, so it must be a plain file name")
+        elif isinstance(source, str) and source.rsplit("/", 1)[-1][:-4].lower() == name.lower():
+            check.bad(where + ".name", "is the saved rack's own name; the built rack needs another, so the saved one is kept")
+    names, indexes = {}, set()
+    listed = check.items(device.get("macros", []), where + ".macros")
+    if "macros" in device and isinstance(device["macros"], list) and not listed:
+        check.bad(where + ".macros", "must list at least one macro")
+    for number, macro in listed:
+        place = "%s.macros[%d]" % (where, number)
+        if not check.keys(macro, place, ("index", "name", "targets"), ("index", "name", "targets")):
+            continue
+        index = macro.get("index")
+        if "index" in macro and (isinstance(index, bool) or not isinstance(index, int) or not 0 <= index <= 15 or index in indexes):
+            check.bad(place + ".index", "must be a macro number 0 to 15, used once")
+        indexes.add(index if isinstance(index, int) else None)
+        if "name" in macro and check.text(macro["name"], place + ".name"):
+            if macro["name"] in names:
+                check.bad(place + ".name", "is the name of another macro of this rack")
+            names[macro["name"]] = index
+        if "targets" in macro and not isinstance(macro["targets"], list):
+            check.bad(place + ".targets", "must be a list")
+    seen = set()
+    for number, variation in check.items(device.get("variations", []), where + ".variations"):
+        place = "%s.variations[%d]" % (where, number)
+        if not check.keys(variation, place, ("name", "macros"), ("name", "macros")):
+            continue
+        if "name" in variation and check.text(variation["name"], place + ".name"):
+            if variation["name"] in seen:
+                check.bad(place + ".name", "is the name of another variation of this rack")
+            seen.add(variation["name"])
+        values = variation.get("macros")
+        if "macros" not in variation:
+            continue
+        if not isinstance(values, dict) or not values:
+            check.bad(place + ".macros", "must be an object of macro name: value, with at least one")
+            continue
+        for key, value in values.items():
+            if key not in names:
+                check.bad("%s.macros.%s" % (place, key), "is not a macro of this rack; it has: %s" % ", ".join(names))
+            elif isinstance(value, str):
+                check.text(value, "%s.macros.%s" % (place, key))
+            else:
+                check.number(value, "%s.macros.%s" % (place, key), 0, 127)
+    if not isinstance(device.get("parameters", {}), dict):
+        check.bad(where + ".parameters", "must be an object of name: value")
+    else:
+        for key, value in device.get("parameters", {}).items():
+            check.level(value, "%s.parameters.%s" % (where, key))
+
+
 def _check_device(check, device, where):
+    if isinstance(device, dict) and "rack" in device and "device" not in device and "plugin" not in device:
+        return _check_rack(check, device, where)
     if not check.keys(device, where, ("device", "plugin", "name", "parameters", "properties", "sidechain")):
         return
     if ("device" in device) == ("plugin" in device):
-        check.bad(where, "needs exactly one of device (one of Live's own, by name) or plugin (a third-party plugin, by name)")
+        check.bad(where, "needs exactly one of device (one of Live's own, by name), plugin (a third-party plugin, by name) "
+                  "or rack (a rack saved in the User Library)")
     for key in ("device", "plugin", "name"):
         if key in device:
             check.text(device[key], "%s.%s" % (where, key))
@@ -511,7 +580,7 @@ def _wanted_tracks(spec):
 
 
 def _device_names(device):
-    kind = device.get("device", device.get("plugin"))
+    kind = device.get("device", device.get("plugin", device.get("name")))
     return device.get("name", kind), kind
 
 
@@ -588,7 +657,7 @@ def read_state(spec, live):
             if position is None:
                 continue
             where = dict(_address(detail["row"]), device_path=chain[position]["device_path"])
-            if device.get("properties"):
+            if device.get("properties") or device.get("variations"):
                 extra.append((detail["properties"], index, ("get_device_properties", where)))
             if device.get("sidechain"):
                 extra.append((detail["sidechain"], index, ("get_device_routing", where)))
@@ -759,6 +828,12 @@ def _device_settings(device, label, found, properties, sidechain, target, automa
                 target, parameter_index=parameter["parameter_index"], parameter_id=parameter.get("parameter_id"), **value)))
             for kept in _unless_automated(diff, parameter, (name, parameter["name"]) in automated):
                 yield kept
+    if device.get("variations"):
+        counts = [item["value"] for item in (properties or {}).get("properties", []) if item["name"] == "variation_count"]
+        if counts != [len(device["variations"])]:
+            yield _Diff("settings", label, "variations", len(device["variations"]), counts[0] if counts else None,
+                        reason=(properties or {}).get("error") or "the rack in Live holds another number of macro variations; "
+                        "delete the rack and build again, or store them by hand")
     if device.get("properties"):
         listed = {item["name"]: item for item in (properties or {}).get("properties", [])}
         for key, wanted in device["properties"].items():
@@ -823,7 +898,10 @@ def differences(spec, state):
             name, kind = _device_names(device)
             label, position = "%s / device '%s'" % (where, name), detail["matches"][index]
             if position is None:
-                if "plugin" in device:
+                if "rack" in device:
+                    yield _Diff("devices", label, "exists", True, False, ("load_rack", dict(target, rack=device)),
+                                "built from the saved rack and loaded")
+                elif "plugin" in device:
                     yield _Diff("devices", label, "exists", True, False, ("load_plugin", dict(target, plugin=kind, name=name)), "loaded")
                 else:
                     # Named at once: a default preset of the user's can give a
@@ -995,7 +1073,86 @@ def _load_plugin(live, fix, uris):
         raise RuntimeError("the plugin was sent to Live but %d new devices appeared on the track" % len(fresh))
 
 
-def _apply(live, diffs, applied, uris, size):
+def _load_one(live, address, uri):
+    """Load a browser item onto a track and return the one new device."""
+    before = live.send("get_device_chain", dict(address))
+    live.send("load_browser_item", dict(address, item_uri=uri))
+    after = live.send("get_device_chain", dict(address))
+    known = set(device["target_id"] for device in before.get("devices", []))
+    fresh = [device for device in after.get("devices", []) if device["target_id"] not in known]
+    if len(fresh) != 1:
+        raise RuntimeError("the rack was sent to Live but %d new devices appeared on the track" % len(fresh))
+    return fresh[0]
+
+
+def _load_again(live, address, uri, device, variations):
+    """Load an instrument rack over itself, so the copy on the track is the one
+    from the finished file. Live puts it in the same place, and it answers to
+    the same identity, so it is known by the variations it now holds."""
+    count = len(live.send("get_device_chain", dict(address)).get("devices", []))
+    live.send("load_browser_item", dict(address, item_uri=uri))
+    if len(live.send("get_device_chain", dict(address)).get("devices", [])) != count:
+        raise RuntimeError("the rack was loaded a second time beside the first; delete one of the two")
+    listed = live.send("get_device_properties", dict(address, device_path=device["device_path"])).get("properties", [])
+    held = [item["value"] for item in listed if item["name"] == "variation_count"]
+    if held != [variations]:
+        raise RuntimeError("the rack was loaded again from its finished file but holds %s variations, not %d"
+                           % (held[0] if held else "no", variations))
+
+
+def _load_rack(live, fix, sleep, notes):
+    """Write the rack's preset with its macros, load it, and give it its
+    variations. A variation stated as Live shows it (\"-6 dB\") is turned into
+    a macro position by setting the loaded macro and reading it back."""
+    rack, address = fix["rack"], {"track_index": fix["track_index"], "track_type": fix["track_type"]}
+    index_of = dict((macro["name"], macro["index"]) for macro in rack["macros"])
+    variations = rack.get("variations", [])
+    direct = all(not isinstance(value, str) for variation in variations for value in variation["macros"].values())
+    def write(found=None):
+        fields = {"action": "write", "source": rack["rack"], "name": rack["name"], "macros": rack["macros"], "replace": True}
+        if found:
+            fields["variations"] = [{"name": variation["name"], "values": [{"macro": index_of[key], "value": value}
+                                                                             for key, value in values.items()]}
+                                    for variation, values in zip(variations, found)]
+        return live.send("rack_preset", fields)
+    written = write([variation["macros"] for variation in variations] if direct else None)
+    uri = None
+    for _ in range(20):
+        listed = live.send("get_browser_items_at_path", {"path": written["browser_path"]}).get("items", [])
+        uri = next((item["uri"] for item in listed if item.get("name") == written["file_name"]), None)
+        if uri is not None:
+            break
+        sleep(1.5)
+    if uri is None:
+        raise RuntimeError("Live's browser did not list %s within 30 seconds of it being written" % written["path"])
+    device = _load_one(live, address, uri)
+    if not variations or direct:
+        return
+    target = dict(address, target_id=fix["target_id"], device_path=device["device_path"], device_id=device["target_id"])
+    macros = dict((parameter["name"], parameter) for parameter in device["parameters"])
+    def move(name, value):
+        if name not in macros:
+            raise RuntimeError("the loaded rack has no macro called '%s'" % name)
+        return live.send("set_device_parameter_value", dict(
+            target, parameter_index=macros[name]["parameter_index"], parameter_id=macros[name].get("parameter_id"),
+            **({"display_value": value} if isinstance(value, str) else {"value": value})))["value"]
+    reloads = written.get("kind") == "Instrument"       # a new instrument takes the place of the one on the track
+    found = []
+    for variation in variations:
+        found.append(dict((name, move(name, value)) for name, value in variation["macros"].items()))
+        if not reloads:
+            live.send("edit_rack", dict(target, action="store_variation"))
+    write(found)
+    if reloads:
+        _load_again(live, address, uri, device, len(variations))
+        return
+    for name in set(name for values in found for name in values):
+        move(name, macros[name]["value"])
+    notes.append("the names of the variations of rack '%s' (Live cannot name a variation in a loaded rack; the preset file "
+                 "has them, and the loaded rack has the variations in the same order)" % rack["name"])
+
+
+def _apply(live, diffs, applied, uris, size, sleep=None, notes=None):
     """Run the fixes in order. Raises _StepFailed at the first one Live refuses."""
     waiting = []
     def send(group):
@@ -1034,19 +1191,34 @@ def _apply(live, diffs, applied, uris, size):
         finally:
             del waiting[:]
     for diff in diffs:
-        if isinstance(diff.fix, list) or diff.fix[0] != "load_plugin":
+        if isinstance(diff.fix, list) or diff.fix[0] not in ("load_plugin", "load_rack"):
             waiting.append(diff)
             continue
         flush()
         try:
-            _load_plugin(live, diff.fix[1], uris)
+            if diff.fix[0] == "load_rack":
+                _load_rack(live, diff.fix[1], sleep or time.sleep, notes if notes is not None else [])
+            else:
+                _load_plugin(live, diff.fix[1], uris)
         except Exception as error:
             raise _StepFailed(diff.where, str(error))
         applied.append({"where": diff.where, "what": diff.what})
     flush()
 
 
-def build(spec, send):
+def _missing_racks(spec, state, live):
+    """A problem for each saved rack that a rack still to be loaded is built from and that cannot be read."""
+    sources = [diff.fix[1]["rack"]["rack"] for diff in differences(spec, state)
+               if isinstance(diff.fix, tuple) and diff.fix[0] == "load_rack"]
+    for section, track, _ in _wanted_tracks(spec):
+        if state["detail"].get((section, track["name"])) is None:
+            sources += [device["rack"] for device in track.get("devices", []) if "rack" in device]
+    sources = list(dict.fromkeys(sources))
+    answers = live.read([("rack_preset", {"action": "read", "source": source}) for source in sources]) if sources else []
+    return ["saved rack '%s' cannot be used: %s" % (source, answer["error"]) for source, answer in zip(sources, answers) if "error" in answer]
+
+
+def build(spec, send, sleep=None):
     """Make the open set match the spec, then check it. Returns the report;
     raises Refused (nothing written) when the spec cannot be applied here."""
     live = _Live(send)
@@ -1057,9 +1229,11 @@ def build(spec, send):
     uris = {}
     if not problems:
         uris, problems = _find_plugins(spec, state, live)
+    if not problems:
+        problems = _missing_racks(spec, state, live)
     if problems:
         raise Refused(problems)
-    applied, failed = [], None
+    applied, failed, notes = [], None, []
     for phase in PHASES:
         if phase == "automation":
             todo = [diff for diff in automation_differences(spec, state, live) if diff.fix]
@@ -1068,13 +1242,13 @@ def build(spec, send):
         if not todo:
             continue
         try:
-            _apply(live, todo, applied, uris, AUTOMATION_BATCH if phase == "automation" else BATCH)
+            _apply(live, todo, applied, uris, AUTOMATION_BATCH if phase == "automation" else BATCH, sleep, notes)
         except _StepFailed as error:
             failed = {"where": error.where, "message": error.message, "phase": phase}
         state = read_state(spec, live)
         if failed:
             break
-    found, skipped = list(differences(spec, state)), []
+    found, skipped = list(differences(spec, state)), list(notes)
     if _all_lanes(spec, spec["tempo"] or state["tempo"]):
         if failed:
             skipped.append("automation (the build stopped before it)")

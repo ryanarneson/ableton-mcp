@@ -22,12 +22,12 @@ def call(name, **arguments):
 
 def test_all_guarded_tools_are_registered():
     """Regression: removing telemetry once dropped the registration call."""
-    assert len(DESCRIPTIONS) == 47
+    assert len(DESCRIPTIONS) == 48
     assert set(DESCRIPTIONS) <= set(TOOLS)
 
 
 def test_registered_tool_set_is_the_expected_size():
-    assert len(TOOLS) == 77
+    assert len(TOOLS) == 78
 
 
 @pytest.mark.parametrize("name", sorted(DESCRIPTIONS))

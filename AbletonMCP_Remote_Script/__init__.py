@@ -49,7 +49,7 @@ EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.15.0"
+SCRIPT_VERSION = "1.16.0"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -154,6 +154,7 @@ INTEGRATION_COMMANDS = {
 
     "edit_device": ("_cmd_edit_device", True),
     "edit_rack": ("_cmd_edit_rack", True),
+    "rack_preset": ("_cmd_rack_preset", False),
     "get_device_properties": ("_cmd_get_device_properties", False),
     "set_device_property": ("_cmd_set_device_property", True),
     "get_device_routing": ("_cmd_get_device_routing", False),
@@ -205,7 +206,7 @@ _command_clock = getattr(time, "monotonic", time.time)
 
 def command_timeout(command):
     kind = command.get("type") if isinstance(command, dict) else None
-    return LONG_COMMAND_TIMEOUT if kind in ("create_audio_clip", "batch") else COMMAND_TIMEOUT
+    return LONG_COMMAND_TIMEOUT if kind in ("create_audio_clip", "batch", "load_browser_item") else COMMAND_TIMEOUT
 
 
 # Focused mutation primitives informed by PR #119; no generic setter command.
@@ -366,7 +367,7 @@ SAFETY_COMMANDS = {
     "playback": set(("start_playback", "stop_playback", "fire_clip", "stop_clip", "fire_scene", "stop_all_clips", "jump_to_cue")),
     "mixer": set(("set_track_mixer", "set_rack_chain")),
     "routing": set(("set_track_routing", "set_track_monitoring", "set_device_routing")),
-    "structure": set(("create_midi_track", "create_audio_track", "create_clip", "create_audio_clip", "duplicate_track", "create_return_track", "create_scene", "duplicate_scene", "move_device", "load_browser_item", "load_instrument_or_effect", "map_rack_magnitude", "duplicate_session_clip_to_arrangement", "capture_midi", "insert_device", "insert_rack_chain", "copy_drum_pad")),
+    "structure": set(("create_midi_track", "create_audio_track", "create_clip", "create_audio_clip", "duplicate_track", "create_return_track", "create_scene", "duplicate_scene", "move_device", "load_browser_item", "load_instrument_or_effect", "map_rack_magnitude", "duplicate_session_clip_to_arrangement", "capture_midi", "insert_device", "insert_rack_chain", "copy_drum_pad", "rack_preset")),
     "undo": set(("undo", "redo")),
 }
 
@@ -534,6 +535,377 @@ class _EnvelopeEventStandIn(object):
 
 
 _WAIT_FOR_TICK = object()
+
+
+# ── Rack preset files ─────────────────────────────────────────────────────────
+# Live's scripting interface cannot map a macro to a parameter, but a rack
+# preset file (.adg: gzipped XML, one element to a line) can carry the mapping.
+# In Live's own racks a mapped parameter has a KeyMidi entry with channel 16
+# and the macro's number, and its MidiControllerRange is the mapped range
+# (seen in Live 12.4.1). The file is edited line by line, so that everything
+# not touched stays exactly as Live wrote it.
+
+RACK_PRESET_MACROS = 16
+RACK_PRESET_MAX_BYTES = 64 * 1024 * 1024
+_PRESET_LINE = re.compile(r'^(\s*)<(/?)([\w.]+)((?:\s+[\w.:]+="[^"]*")*)\s*(/?)>\s*$')
+_PRESET_ATTRIBUTE = re.compile(r'([\w.:]+)="([^"]*)"')
+_XML_ESCAPES = (("&", "&amp;"), ("<", "&lt;"), (">", "&gt;"), ('"', "&quot;"))
+
+
+def _xml_text(value):
+    for plain, escaped in _XML_ESCAPES:
+        value = value.replace(plain, escaped)
+    return value
+
+
+def _xml_plain(value):
+    for plain, escaped in reversed(_XML_ESCAPES):
+        value = value.replace(escaped, plain)
+    return value
+
+
+class _PresetNode(object):
+    def __init__(self, tag, attributes, start, parent):
+        self.tag, self.attributes, self.start, self.end, self.parent, self.children = tag, attributes, start, start, parent, []
+
+    def child(self, tag):
+        for node in self.children:
+            if node.tag == tag:
+                return node
+        return None
+
+    def value(self, tag, default=None):
+        node = self.child(tag)
+        return default if node is None else _xml_plain(node.attributes.get("Value", default if default is not None else ""))
+
+
+def _preset_tree(lines):
+    """The elements of a preset as a tree that remembers each one's lines.
+    Lines that are not an element on their own (a plugin's stored state) are skipped."""
+    root = _PresetNode("", {}, -1, None)
+    current = root
+    for number, line in enumerate(lines):
+        match = _PRESET_LINE.match(line)
+        if not match:
+            continue
+        closing, tag, attributes, empty = match.group(2), match.group(3), match.group(4), match.group(5)
+        if closing:
+            if current.tag != tag:
+                raise ValueError("This file is not laid out as Live writes presets (line %d)" % (number + 1))
+            current.end = number
+            current = current.parent
+            continue
+        node = _PresetNode(tag, dict(_PRESET_ATTRIBUTE.findall(attributes)), number, current)
+        current.children.append(node)
+        if not empty:
+            current = node
+    if current is not root:
+        raise ValueError("This file is not laid out as Live writes presets (an element is left open)")
+    return root
+
+
+def _preset_number(text):
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return None
+
+
+class _PresetRack(object):
+    """One rack in a preset file: where its macros are and which devices it holds."""
+    def __init__(self, node, path):
+        device = node.child("Device")
+        shell = device.children[0] if device is not None and device.children else None
+        if shell is None or not shell.tag.endswith("GroupDevice"):
+            raise ValueError("This file is not a rack preset")
+        self.node, self.shell, self.path = node, shell, list(path)
+        self.kind = shell.tag[:-len("GroupDevice")]
+        self.chains, self.devices, self.racks = [], [], [self]
+        if not path:
+            self.devices.append({"path": [], "node": shell, "rack": self, "owner": self})      # its own selector and switch
+        for chain_index, branch in enumerate((node.child("BranchPresets") or _PresetNode("", {}, 0, None)).children):
+            self.chains.append({"index": chain_index, "name": branch.value("Name", "")})
+            for device_index, preset in enumerate((branch.child("DevicePresets") or _PresetNode("", {}, 0, None)).children):
+                place = self.path + [chain_index, device_index]
+                if preset.tag == "GroupDevicePreset":
+                    inner = _PresetRack(preset, place)
+                    self.devices.append({"path": place, "node": inner.shell, "rack": inner, "owner": self})
+                    for entry in inner.devices:
+                        self.devices.append(entry)
+                    self.racks += inner.racks
+                else:
+                    holder = preset.child("Device")
+                    if holder is not None and holder.children:
+                        self.devices.append({"path": place, "node": holder.children[0], "rack": None, "owner": self})
+                    elif preset.child("PowerMacroControlIndex") is not None:
+                        # A third-party plugin: stored whole, with its Configured parameters in a list of their own.
+                        self.devices.append({"path": place, "node": preset, "rack": None, "owner": self})
+            mixer = (branch.child("MixerPreset") or _PresetNode("", {}, 0, None)).children
+            holder = mixer[0].child("Device") if mixer else None
+            if holder is not None and holder.children:
+                self.devices.append({"path": self.path + [chain_index, "mixer"], "node": holder.children[0], "rack": None, "owner": self})
+
+
+def _preset_parameters(device):
+    """(name, node) for each parameter of a device: an element holding a Manual
+    value. A plugin's are named by the plugin; others by their place in the device."""
+    found = []
+    if device.child("PowerMacroControlIndex") is not None:
+        # A plugin's entries carry no names, only the plugin's own number for each.
+        for entry in (device.child("ParameterSettings") or _PresetNode("", {}, 0, None)).children:
+            found.append(("id:" + entry.value("ParameterId", ""), entry))
+        found.append(("On", device))
+        return found
+    def walk(node, trail):
+        for child in node.children:
+            if child.tag.startswith("MacroControls."):
+                continue
+            if child.child("Manual") is not None and child.child("LomId") is not None:
+                found.append(("/".join(trail + [child.tag]), child))
+            else:
+                walk(child, trail + [child.tag])
+    walk(device, [])
+    return found
+
+
+def _preset_mapping(parameter):
+    """The macro a parameter is mapped to, or None."""
+    if parameter.tag == "PluginParameterSettings" or parameter.child("PowerMacroControlIndex") is not None:
+        number = _preset_number(parameter.value("MacroControlIndex" if parameter.tag == "PluginParameterSettings" else "PowerMacroControlIndex"))
+        return None if number is None or number < 0 else int(number)
+    key = parameter.child("KeyMidi")
+    if key is None or key.value("Channel") != "16" or key.value("IsNote") == "true":
+        return None
+    number = _preset_number(key.value("NoteOrController"))
+    return None if number is None else int(number)
+
+
+def _preset_range(parameter):
+    """The element holding a parameter's Min and Max, or None for a switch or an unmapped plugin parameter."""
+    if parameter.child("PowerMacroControlIndex") is not None:
+        return None
+    span = parameter.child("MidiControllerRange")
+    if span is not None and parameter.tag == "PluginParameterSettings":
+        span = span.child("MidiControllerRange")
+    return span
+
+
+def _preset_parameter_record(name, node):
+    if node.tag == "PluginParameterSettings":
+        item = {"name": name, "plugin_parameter_id": int(_preset_number(node.value("ParameterId")) or 0),
+                "live_parameter_index": int(_preset_number(node.value("Index")) or 0)}
+    elif node.child("PowerMacroControlIndex") is not None:
+        item = {"name": name, "value": node.value("IsOn", "")}
+    else:
+        item = {"name": name, "value": node.value("Manual", "")}
+    span = _preset_range(node)
+    if span is not None:
+        item["min"], item["max"] = _preset_number(span.value("Min")), _preset_number(span.value("Max"))
+    item["macro"] = _preset_mapping(node)
+    return item
+
+
+def _preset_device_name(node):
+    return node.value("UserName", "") or node.value("Name", "")
+
+
+def describe_rack_preset(text):
+    """What a rack preset file holds: chains, devices and their parameters as
+    the file has them, and what each macro moves."""
+    lines = text.split("\n")
+    root = _preset_tree(lines)
+    top = root.child("Ableton")
+    holder = top.child("GroupDevicePreset") if top is not None else None
+    if holder is None:
+        raise ValueError("This file is not a rack preset")
+    rack = _PresetRack(holder, [])
+    def macros_of(one):
+        macros = [{"index": index, "name": one.shell.value("MacroDisplayNames.%d" % index, "Macro %d" % (index + 1)), "targets": []}
+                  for index in range(RACK_PRESET_MACROS)]
+        for entry in rack.devices:
+            if entry["owner"] is not one:
+                continue
+            for name, node in _preset_parameters(entry["node"]):
+                macro = _preset_mapping(node)
+                if macro is not None and 0 <= macro < RACK_PRESET_MACROS:
+                    target = {"path": entry["path"], "parameter": name}
+                    span = _preset_range(node)
+                    if span is not None:
+                        target["min"], target["max"] = _preset_number(span.value("Min")), _preset_number(span.value("Max"))
+                    macros[macro]["targets"].append(target)
+        return macros
+    devices = []
+    for entry in rack.devices:
+        record = {"path": entry["path"], "class": entry["node"].tag, "name": _preset_device_name(entry["node"]), "parameters": []}
+        for name, node in _preset_parameters(entry["node"]):
+            record["parameters"].append(_preset_parameter_record(name, node))
+        if entry["rack"] is not None and entry["path"]:
+            record["macros"] = macros_of(entry["rack"])
+            record["visible_macros"] = int(_preset_number(entry["rack"].shell.value("NumVisibleMacroControls", "8")) or 8)
+        devices.append(record)
+    return {"kind": rack.kind, "name": rack.shell.value("UserName", ""), "live_version": top.attributes.get("Creator", ""),
+            "chains": rack.chains, "devices": devices, "macros": macros_of(rack), "variations": _preset_variations(rack),
+            "visible_macros": int(_preset_number(rack.shell.value("NumVisibleMacroControls", "8")) or 8)}
+
+
+def _preset_variations(rack):
+    """The rack's own macro variations: each a name and the macro values (0 to 127) it holds."""
+    holder = rack.shell.child("MacroVariations")
+    snapshots = holder.child("MacroSnapshots") if holder is not None else None
+    found = []
+    for snapshot in (snapshots.children if snapshots is not None else []):
+        values = [{"macro": index, "value": _preset_number(snapshot.value("MacroValues.%d" % index))}
+                  for index in range(RACK_PRESET_MACROS) if snapshot.value("MacroHasValue.%d" % index) == "true"]
+        found.append({"name": _xml_plain(snapshot.value("SnapshotName", "")), "values": values})
+    return found
+
+
+def map_rack_preset(text, macros=None, variations=None):
+    """The preset with the given macro mappings and macro variations written in.
+    Each macro is {index, name?, rack?: path of a rack inside, targets: [{path,
+    parameter, min?, max?}]}; min and max are in the file's own units, as
+    describe_rack_preset shows them. variations, when given, become the rack's
+    whole list: each is {name, values: [{macro, value 0-127}]}."""
+    macros = [] if macros is None else macros
+    if not isinstance(macros, list) or (variations is not None and not isinstance(variations, list)):
+        raise ValueError("macros and variations must be lists")
+    if not macros and not variations:
+        raise ValueError("Give at least one macro or one variation to write")
+    lines = text.split("\n")
+    top = _preset_tree(lines).child("Ableton")
+    holder = top.child("GroupDevicePreset") if top is not None else None
+    if holder is None:
+        raise ValueError("This file is not a rack preset")
+    rack = _PresetRack(holder, [])
+    by_path = dict((tuple(entry["path"]), entry) for entry in rack.devices)
+    edits, used = [], set()          # (line, how many lines to drop, the lines to put there)
+    def number(value, label):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or math.isnan(value) or math.isinf(value):
+            raise ValueError(label + " must be a number")
+        return ("%r" % float(value))[:-2] if float(value) == int(value) and abs(value) < 1e15 else repr(float(value))
+    for macro in macros:
+        if not isinstance(macro, dict) or set(macro) - {"index", "name", "rack", "targets"}:
+            raise ValueError("Unknown macro field; a macro is {index, name, rack, targets}")
+        index = macro.get("index")
+        if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < RACK_PRESET_MACROS:
+            raise ValueError("A macro's index must be 0 to %d" % (RACK_PRESET_MACROS - 1))
+        where = macro.get("rack", [])
+        if not isinstance(where, list):
+            raise ValueError("rack must be the path of a rack inside the preset")
+        owners = [one for one in rack.racks if one.path == where]
+        if not owners:
+            raise ValueError("There is no rack at %r in this preset" % (where,))
+        owner = owners[0]
+        name = macro.get("name")
+        if name is not None:
+            if not isinstance(name, str) or not name.strip() or len(name) > 64:
+                raise ValueError("A macro's name must be 1 to 64 characters")
+            label = owner.shell.child("MacroDisplayNames.%d" % index)
+            if label is None:
+                raise ValueError("This preset has no name slot for macro %d" % index)
+            pad = lines[label.start][:len(lines[label.start]) - len(lines[label.start].lstrip())]
+            edits.append((label.start, 1, [pad + '<MacroDisplayNames.%d Value="%s" />' % (index, _xml_text(name))]))
+        visible = owner.shell.child("NumVisibleMacroControls")
+        needed = index + 1 + (index + 1) % 2                    # Live shows macros in pairs
+        if visible is not None and int(_preset_number(visible.attributes.get("Value")) or 0) < needed:
+            visible.attributes["Value"] = str(needed)
+            pad = lines[visible.start][:len(lines[visible.start]) - len(lines[visible.start].lstrip())]
+            edits.append((visible.start, 1, [pad + '<NumVisibleMacroControls Value="%d" />' % needed]))
+        targets = macro.get("targets")
+        if not isinstance(targets, list):
+            raise ValueError("A macro's targets must be a list")
+        for target in targets:
+            if not isinstance(target, dict) or set(target) - {"path", "parameter", "min", "max"}:
+                raise ValueError("Unknown target field; a target is {path, parameter, min, max}")
+            entry = by_path.get(tuple(target.get("path")) if isinstance(target.get("path"), list) else None)
+            if entry is None:
+                raise ValueError("There is no device at %r in this preset" % (target.get("path"),))
+            if entry["owner"] is not owner:
+                raise ValueError("The device at %r is inside the rack at %r: only that rack's macros can move it; give the "
+                                 "macro that rack's path as rack" % (entry["path"], entry["owner"].path))
+            parameters = _preset_parameters(entry["node"])
+            nodes = [node for label, node in parameters if label == target.get("parameter")]
+            if len(nodes) != 1:
+                raise ValueError("The device at %r %s parameter %r; it has: %s" % (
+                    entry["path"], "has no" if not nodes else "has more than one", target.get("parameter"),
+                    ", ".join(label for label, _ in parameters)))
+            node = nodes[0]
+            if node.start in used:
+                raise ValueError("Parameter %r of the device at %r is mapped twice" % (target["parameter"], entry["path"]))
+            used.add(node.start)
+            if ("min" in target) != ("max" in target):
+                raise ValueError("Give both min and max, or neither for the whole range")
+            indent_of = lambda line: lines[line][:len(lines[line]) - len(lines[line].lstrip())]
+            if node.child("PowerMacroControlIndex") is not None or node.tag == "PluginParameterSettings":
+                plugin_switch = node.tag != "PluginParameterSettings"
+                if plugin_switch and "min" in target:
+                    raise ValueError("Parameter %r is a switch: it takes no range" % target["parameter"])
+                slot = node.child("PowerMacroControlIndex" if plugin_switch else "MacroControlIndex")
+                edits.append((slot.start, 1, [indent_of(slot.start) + '<%s Value="%d" />' % (slot.tag, index)]))
+                if not plugin_switch:
+                    # A plugin parameter runs 0 to 1; unmapped it has no range at all.
+                    outer, inner = node.child("MidiControllerRange"), _preset_range(node)
+                    low = number(target["min"], "min") if "min" in target else (inner.value("Min", "0") if inner is not None else "0")
+                    high = number(target["max"], "max") if "max" in target else (inner.value("Max", "1") if inner is not None else "1")
+                    pad = indent_of(outer.start)
+                    edits.append((outer.start, outer.end - outer.start + 1, [
+                        pad + "<MidiControllerRange>", pad + '\t<MidiControllerRange Id="0">', pad + '\t\t<Min Value="%s" />' % low,
+                        pad + '\t\t<Max Value="%s" />' % high, pad + "\t</MidiControllerRange>", pad + "</MidiControllerRange>"]))
+                continue
+            span = node.child("MidiControllerRange")
+            if "min" in target:
+                if span is None:
+                    raise ValueError("Parameter %r is a switch: it takes no range" % target["parameter"])
+                low, high = number(target["min"], "min"), number(target["max"], "max")
+                pad = lines[span.start] [:len(lines[span.start]) - len(lines[span.start].lstrip())] + "\t"
+                edits.append((span.child("Min").start, 1, [pad + '<Min Value="%s" />' % low]))
+                edits.append((span.child("Max").start, 1, [pad + '<Max Value="%s" />' % high]))
+            anchor = node.child("LomId")
+            pad = lines[anchor.start][:len(lines[anchor.start]) - len(lines[anchor.start].lstrip())]
+            block = [pad + "<KeyMidi>", pad + '\t<PersistentKeyString Value="" />', pad + '\t<IsNote Value="false" />',
+                     pad + '\t<Channel Value="16" />', pad + '\t<NoteOrController Value="%d" />' % index,
+                     pad + '\t<LowerRangeNote Value="-1" />', pad + '\t<UpperRangeNote Value="-1" />',
+                     pad + '\t<ControllerMapMode Value="0" />', pad + "</KeyMidi>"]
+            old = node.child("KeyMidi")
+            if old is not None:
+                edits.append((old.start, old.end - old.start + 1, block))
+            else:
+                edits.append((anchor.start + 1, 0, block))
+    if variations:
+        holder = rack.shell.child("MacroVariations")
+        snapshots = holder.child("MacroSnapshots") if holder is not None else None
+        if snapshots is None:
+            raise ValueError("This preset has no place for macro variations")
+        pad = lines[snapshots.start][:len(lines[snapshots.start]) - len(lines[snapshots.start].lstrip())]
+        block = [pad + "<MacroSnapshots>"]
+        for place, variation in enumerate(variations):
+            if not isinstance(variation, dict) or set(variation) != {"name", "values"}:
+                raise ValueError("A variation is {name, values: [{macro, value}]}")
+            name, values = variation["name"], variation["values"]
+            if not isinstance(name, str) or not name.strip() or len(name) > 64:
+                raise ValueError("A variation's name must be 1 to 64 characters")
+            if not isinstance(values, list) or not values:
+                raise ValueError("A variation must hold at least one macro value")
+            held = {}
+            for item in values:
+                if not isinstance(item, dict) or set(item) != {"macro", "value"}:
+                    raise ValueError("A variation's value is {macro, value}")
+                index = item["macro"]
+                if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < RACK_PRESET_MACROS or index in held:
+                    raise ValueError("A variation names each macro once, by index 0 to %d" % (RACK_PRESET_MACROS - 1))
+                held[index] = number(item["value"], "value")
+                if not 0 <= item["value"] <= 127:
+                    raise ValueError("A macro value must be 0 to 127")
+            block += [pad + '\t<MacroSnapshot Id="%d">' % place, pad + '\t\t<AutogeneratedNameIndex Value="0" />',
+                      pad + '\t\t<SnapshotName Value="%s" />' % _xml_text(name)]
+            block += [pad + '\t\t<MacroValues.%d Value="%s" />' % (index, held.get(index, "-1")) for index in range(RACK_PRESET_MACROS)]
+            block += [pad + '\t\t<MacroHasValue.%d Value="%s" />' % (index, "true" if index in held else "false") for index in range(RACK_PRESET_MACROS)]
+            block.append(pad + "\t</MacroSnapshot>")
+        block.append(pad + "</MacroSnapshots>")
+        edits.append((snapshots.start, snapshots.end - snapshots.start + 1, block))
+    for start, drop, new in sorted(edits, key=lambda edit: -edit[0]):
+        lines[start:start + drop] = new
+    return "\n".join(lines)
 
 
 class DeferredOperation(object):
@@ -4928,6 +5300,81 @@ class AbletonMCP(ControlSurface):
         self.__class__ = getattr(module, type(self).__name__)
         return {"script_version": module.SCRIPT_VERSION, "previous_version": previous,
                 "commands": len(module.SCRIPT_CAPABILITIES)}
+
+    # ── Rack preset files ─────────────────────────────────────────────────────
+
+    def _user_library(self):
+        """The User Library this script is installed in (…/User Library/Remote Scripts/<name>/)."""
+        folder = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        if not os.path.isdir(os.path.join(folder, "Presets")):
+            raise ValueError("The User Library was not found: this needs the Remote Script installed in the User Library's "
+                             "Remote Scripts folder")
+        return folder
+
+    def _preset_file(self, relative, must_exist):
+        if not isinstance(relative, str) or not relative.lower().endswith(".adg"):
+            raise ValueError("A rack preset is a .adg file")
+        parts = relative.replace("\\", "/").split("/")
+        if (os.path.isabs(relative) or ":" in relative or parts[0] != "Presets"
+                or any(part in ("", ".", "..") for part in parts)):
+            raise ValueError("The preset must be inside the User Library's Presets folder, given as Presets/.../name.adg")
+        library = os.path.realpath(self._user_library())
+        path = os.path.realpath(os.path.join(library, *parts))
+        if not path.startswith(os.path.join(library, "Presets") + os.sep):
+            raise ValueError("The preset must be inside the User Library's Presets folder")
+        if must_exist and not os.path.isfile(path):
+            raise ValueError("No such preset in the User Library: " + relative)
+        return path, parts
+
+    def _cmd_rack_preset(self, params):
+        """Read a rack preset in the User Library, or write a copy with macro mappings."""
+        import gzip
+        action = params.get("action")
+        if action not in ("read", "write"):
+            raise ValueError("action must be read or write")
+        if set(params) - ({"action", "source"} | ({"name", "macros", "variations", "replace"} if action == "write" else set())):
+            raise ValueError("Unknown rack preset field")
+        if action == "write":
+            name = params.get("name")
+            if (not isinstance(name, str) or not name.strip() or len(name) > 120 or name.strip(" .") != name
+                    or re.search(r'[\\/:*?"<>|\x00-\x1f]', name)):
+                raise ValueError("name must be a plain file name of 1 to 120 characters, without the .adg")
+            if not isinstance(params.get("replace", False), bool):
+                raise ValueError("replace must be true or false")
+        source, parts = self._preset_file(params.get("source"), True)
+        if os.path.getsize(source) > RACK_PRESET_MAX_BYTES:
+            raise ValueError("That preset is too large to read here")
+        try:
+            handle = gzip.open(source, "rb")
+            try:
+                text = handle.read(RACK_PRESET_MAX_BYTES * 16).decode("utf-8")
+            finally:
+                handle.close()
+        except (IOError, OSError, EOFError, UnicodeDecodeError) as error:
+            raise ValueError("%s cannot be read as a preset: %s" % (params["source"], error))
+        if action == "read":
+            return describe_rack_preset(text)
+        relative = "/".join(parts[:-1] + [name + ".adg"])
+        target, _ = self._preset_file(relative, False)
+        if os.path.normcase(target) == os.path.normcase(source):
+            raise ValueError("The new preset would be written over its own source; give it another name")
+        mapped = map_rack_preset(text, params.get("macros"), params.get("variations"))
+        described = describe_rack_preset(mapped)              # it must still read as a preset
+        if os.path.exists(target) and not params.get("replace", False):
+            raise ValueError("%s already exists; pass replace to write over it" % relative)
+        self._check_safety("rack_preset", category="structure")
+        partial = target + ".part"
+        handle = gzip.open(partial, "wb")
+        try:
+            handle.write(mapped.encode("utf-8"))
+        finally:
+            handle.close()
+        if os.path.exists(target):
+            os.remove(target)
+        os.rename(partial, target)
+        return {"path": relative, "file_name": name + ".adg", "browser_path": "user_library/" + "/".join(parts[:-1]), "kind": described["kind"],
+                "macros": [macro for macro in described["macros"] if macro["targets"]], "visible_macros": described["visible_macros"],
+                "variations": described["variations"]}
 
     # ── Meters ────────────────────────────────────────────────────────────────
 
