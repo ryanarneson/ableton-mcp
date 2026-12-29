@@ -179,6 +179,29 @@ Notes:
 - What you change by hand in a rack on the track is not seen, and a rebuild replaces it.
 - A rack holding large plugins can take most of a minute to load.
 
+## Modulators
+
+Live's own LFO reaches only what sits in its own rack (see `modulators` under Racks). For a parameter anywhere else, a spec states the MCP's own Max for Live modulator, an LFO or an envelope follower, by where it sits and what it moves:
+
+```json
+"modulators": [
+  {"on": "Bass", "name": "Filter LFO",
+   "target": {"track": "Pad", "device": "Auto Filter", "parameter": "Frequency"},
+   "shape": "triangle", "rate": 0.1, "min": 20, "max": 60},
+  {"on": "Kick", "name": "Duck",
+   "target": {"return": "Hall", "mixer": "volume"},
+   "source": "envelope", "attack": 5, "release": 250, "gain": 6, "min": 100, "max": 40},
+  {"on": "Bass", "name": "Throw", "target": {"track": "Pad", "send": "Hall"}, "rate": 0.25}
+]
+```
+
+- `on` is the track the device sits on, one of the spec's tracks. `name` is the device's name there (`MCP Modulator` when left out); two on one track need two names.
+- `target` names one of `track`, `return` or `master: true`, and then one of: `device` (a device's name on that track) with `parameter`; `device_path` with `parameter`, for a device inside a rack, as `[device, chain, device]`; `mixer` (`volume` or `pan`); or `send` (the return's name).
+- `source` is `lfo` (the default) or `envelope`, which follows the sound of the track the modulator sits on. `shape` is `sine`, `triangle`, `saw_up`, `saw_down` or `square`; `rate` is in Hz, 0.01 to 20. `min` and `max` are percent of the parameter's range; `max` below `min` turns the movement over. `attack` and `release` are in ms and `gain` in dB, for the envelope follower.
+- Modulators are built last, when everything they point at exists. The device finds its target by position, so an audit compares the numbers it holds with where the names are now: after a track or device is moved, the modulator shows as a difference and the next build points it again.
+- The modulator takes the parameter over. Live greys it out and it cannot be set or automated meanwhile, so do not also give that parameter a value, an automation lane or a level target in the spec.
+- The device file must be in Live's User Library: `ableton-mcp-install-script`, on the machine Live runs on, puts it there. It needs Max for Live.
+
 ## What only the set file can hold
 
 Four things have no place in Live's scripting interface, and so cannot be written into the open set: automation on return tracks and the master (they have no clips to carry it), a send's pre/post switch, a clip's Follow Action, and an Arrangement audio clip's fades. All four are plain entries in the set file. The spec lists them under `set_file`, and the `patch` action writes them into a **copy** of a saved set, which you then open:

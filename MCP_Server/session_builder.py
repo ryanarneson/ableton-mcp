@@ -27,7 +27,7 @@ LOUDNESS_TOLERANCE_LU = 0.5
 EXPORTS_NOT_CHECKED = "exports (they are files on disk: run the exports action on the folder they are in)"
 AUTOMATION_BATCH = 8
 AUTOMATION_SAMPLES = 8
-PHASES = ("song", "groups", "structure", "devices", "settings", "clips", "locators", "automation")
+PHASES = ("song", "groups", "structure", "devices", "settings", "clips", "locators", "automation", "modulators")
 CURVES = ("linear", "hold", "sqrt", "squared", "log")
 LFO_SHAPES = ("sine", "triangle")
 LFO_POINTS_PER_CYCLE, LFO_FEWEST_PER_CYCLE, LFO_MAX_POINTS = 16, 8, 512     # 512 is what one automation write takes
@@ -697,7 +697,7 @@ def _check_state_table(check, table, tempo, not_regular):
 def parse_spec(data):
     """Check a spec and return it with every optional part filled in. Raises SpecError."""
     check = _Check()
-    if not check.keys(data, "", ("name", "tempo", "tracks", "returns", "master", "locators", "automation", "state_table", "manual", "measure", "exports", "seed_group", "set_file")):
+    if not check.keys(data, "", ("name", "tempo", "tracks", "returns", "master", "locators", "automation", "state_table", "manual", "measure", "exports", "seed_group", "set_file", "modulators")):
         raise SpecError(check.problems)
     if "seed_group" in data:
         check.text(data["seed_group"], "seed_group")
@@ -792,10 +792,11 @@ def parse_spec(data):
             for kind, entries in section.items():
                 if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
                     check.bad("set_file." + kind, "must be a list of objects")
+    modulators = _check_modulators(check, data)
     if check.problems:
         raise SpecError(check.problems)
     return {"name": data.get("name"), "tempo": None if tempo is None else float(tempo), "exports": list(data.get("exports", [])),
-            "set_file": data.get("set_file"),
+            "set_file": data.get("set_file"), "modulators": modulators,
             "tracks": list(data.get("tracks", [])), "returns": list(data.get("returns", [])), "master": data.get("master"),
             "locators": list(data.get("locators", [])), "automation": list(data.get("automation", [])),
             "state_table": data.get("state_table"), "manual": list(data.get("manual", [])), "measure": data.get("measure"),
@@ -855,6 +856,131 @@ def _all_locators(spec, tempo):
     if table and table.get("locators"):
         found += [(beats(state["time"], tempo), state["name"]) for state in table["states"]]
     return found
+
+
+# ── the MCP's own modulators ─────────────────────────────────────────────────
+
+_MODULATOR_SETTINGS = ("source", "shape", "rate", "min", "max", "attack", "release", "gain")
+
+
+def _check_modulators(check, data):
+    """[{on, name, target, settings}] from the spec's modulators: each is the MCP's Max for Live modulator on the
+    track `on`, moving one parameter named by track, device and parameter (or a mixer control or a send)."""
+    from . import max_modulator
+    tracks = [track.get("name") for track in data.get("tracks", []) if isinstance(track, dict)]
+    returns = [name for track in data.get("returns", []) if isinstance(track, dict) and isinstance(track.get("name"), str)
+               for name in _answers_to("return", track["name"]) + ["%s-%s" % (letter, track["name"]) for letter in "ABCDEFGHIJKL"]]
+    found, seen = [], set()
+    for number, item in check.items(data.get("modulators", []), "modulators"):
+        where = "modulators[%d]" % number
+        if not check.keys(item, where, ("on", "name", "target") + _MODULATOR_SETTINGS, ("on", "target")):
+            continue
+        name = item.get("name", max_modulator.DEVICE_NAME)
+        if not check.text(item["on"], where + ".on") or not check.text(name, where + ".name"):
+            continue
+        if item["on"] not in tracks:
+            check.bad(where + ".on", "names no track of this spec")
+        if (item["on"], name) in seen:
+            check.bad(where + ".name", "has the same name as another modulator on that track; give each its own")
+        seen.add((item["on"], name))
+        target = item["target"]
+        if check.keys(target, where + ".target", ("track", "return", "master", "device", "device_path", "parameter", "mixer", "send")):
+            if len([key for key in ("track", "return", "master") if key in target]) != 1 or target.get("master", True) is not True:
+                check.bad(where + ".target", "needs exactly one of track, return or master (master: true)")
+            kinds = [key for key in ("parameter", "mixer", "send") if key in target]
+            if "device" in target or "device_path" in target or "parameter" in target:
+                if ("device" in target) == ("device_path" in target) or kinds != ["parameter"]:
+                    check.bad(where + ".target", "a device's parameter is given as device (its name) or device_path, and parameter (its name)")
+                path = target.get("device_path", [0])
+                if not isinstance(path, list) or len(path) not in (1, 3, 5) or not all(isinstance(n, int) and not isinstance(n, bool) and n >= 0 for n in path):
+                    check.bad(where + ".target.device_path", "must be [device], [device, chain, device] or [device, chain, device, chain, device]")
+            elif kinds == ["mixer"]:
+                if target["mixer"] not in ("volume", "pan"):
+                    check.bad(where + ".target.mixer", "must be volume or pan (a send is given as send: the return's name)")
+            elif kinds == ["send"]:
+                if target["send"] not in returns:
+                    check.bad(where + ".target.send", "names no return of this spec")
+            else:
+                check.bad(where + ".target", "needs what to move: device and parameter, mixer (volume or pan), or send (a return's name)")
+        settings = dict((key, item[key]) for key in _MODULATOR_SETTINGS if key in item)
+        try:
+            max_modulator.setting_fields(settings)
+        except ValueError as error:
+            check.bad(where, str(error))
+        found.append({"on": item["on"], "name": name, "target": target, "settings": settings})
+    return found
+
+
+def _modulator_target(item, state, live):
+    """(the target as max_modulator.modulate takes it, its numbers, a few words for it), from what Live holds now.
+    Raises ValueError when what the spec names is not there."""
+    from . import max_modulator
+    target = item["target"]
+    if "master" in target:
+        there, words = {"track_type": "master", "track_index": 0}, "the master"
+    elif "return" in target:
+        index = _return_index(state, target["return"])
+        if index is None:
+            raise ValueError("there is no return '%s' in Live" % target["return"])
+        there, words = {"track_type": "return", "track_index": index}, "return '%s'" % target["return"]
+    else:
+        rows = state["rows"]["track"].get(target["track"], [])
+        if len(rows) != 1:
+            raise ValueError("there %s named '%s' in Live" % ("is no track" if not rows else "are %d tracks" % len(rows), target["track"]))
+        there, words = {"track_type": "track", "track_index": rows[0]["track_index"]}, "track '%s'" % target["track"]
+    if "mixer" in target:
+        asked = dict(there, mixer=target["mixer"])
+        return asked, max_modulator.target_fields(asked), "%s %s" % (words, target["mixer"])
+    if "send" in target:
+        index = _return_index(state, target["send"])
+        if index is None:
+            raise ValueError("there is no return '%s' in Live" % target["send"])
+        asked = dict(there, mixer="send", send_index=index)
+        return asked, max_modulator.target_fields(asked), "%s send to '%s'" % (words, target["send"])
+    path = target.get("device_path")
+    if path is None:
+        listed = live.send("get_device_chain", dict(there)).get("devices", [])
+        named = [device for device in listed if device.get("name") == target["device"]]
+        if len(named) != 1:
+            raise ValueError("there %s '%s' on %s" % ("is no device" if not named else "are %d devices named" % len(named), target["device"], words))
+        path = named[0]["device_path"]
+    device = max_modulator._target_device(live.send, there, path)
+    held = [parameter for parameter in device.get("parameters", []) if parameter["name"] == target["parameter"]]
+    if len(held) != 1:
+        raise ValueError("%s on %s has no parameter '%s'; it has: %s" % (device.get("name"), words, target["parameter"],
+                                                                        ", ".join(p["name"] for p in device.get("parameters", [])[1:])))
+    numbers = max_modulator.target_fields(dict(there, device_path=path, parameter_index=held[0]["parameter_index"]))
+    return dict(there, device_path=path, parameter=target["parameter"]), numbers, "%s / %s / %s" % (words, device.get("name"), target["parameter"])
+
+
+def modulator_differences(spec, state, live):
+    """Where a modulator of the spec is missing, points elsewhere or is set otherwise. Reads only."""
+    from . import max_modulator
+    for item in spec["modulators"]:
+        where = "modulator '%s' on track '%s'" % (item["name"], item["on"])
+        rows = state["rows"]["track"].get(item["on"], [])
+        if len(rows) != 1:
+            yield _Diff("modulators", where, "exists", True, False, reason="track '%s' is not in Live (or more than once)" % item["on"])
+            continue
+        try:
+            asked, numbers, words = _modulator_target(item, state, live)
+        except ValueError as error:
+            yield _Diff("modulators", where, "target", "in Live", "missing", reason=str(error))
+            continue
+        wanted = dict(numbers, Map=1, **max_modulator.setting_fields(item["settings"]))
+        chain = live.send("get_device_chain", _address(rows[0])).get("devices", [])
+        mine = [device for device in chain if device.get("name") == item["name"] and str(device.get("class_name", "")).startswith("MxDevice")]
+        fix = ("modulate", {"track_index": rows[0]["track_index"], "target": asked, "settings": dict(item["settings"]), "name": item["name"]})
+        if not mine:
+            yield _Diff("modulators", where, "points at", words, "not on the track", fix, "loaded and pointed at " + words)
+            continue
+        held = dict((parameter["name"], parameter["value"]) for parameter in mine[0].get("parameters", []))
+        off = dict((key, held.get(key)) for key, value in wanted.items()
+                   if held.get(key) is None or abs(float(held[key]) - float(value)) > 1e-4 * max(1.0, abs(float(value))))
+        if off:
+            yield _Diff("modulators", where, "points at", words, "set otherwise: " + ", ".join("%s %s" % (key, "%g" % value if value is not None else "missing")
+                                                                                             for key, value in sorted(off.items())),
+                        fix, "pointed at " + words)
 
 
 # ── talking to Live ──────────────────────────────────────────────────────────
@@ -1528,6 +1654,7 @@ def audit(spec, send):
             skipped.append("automation (Live is playing; it can only be read while stopped)")
         else:
             found += automation_differences(spec, state, live)
+    found += modulator_differences(spec, state, live)
     if _level_targets(spec):
         skipped.append(LEVELS_NOT_CHECKED)
     if (spec["master"] or {}).get("loudness"):
@@ -1742,7 +1869,7 @@ def _apply(live, diffs, applied, uris, size, sleep=None, notes=None):
         finally:
             del waiting[:]
     for diff in diffs:
-        if isinstance(diff.fix, list) or diff.fix[0] not in ("load_plugin", "load_rack", "load_preset"):
+        if isinstance(diff.fix, list) or diff.fix[0] not in ("load_plugin", "load_rack", "load_preset", "modulate"):
             waiting.append(diff)
             continue
         flush()
@@ -1751,6 +1878,9 @@ def _apply(live, diffs, applied, uris, size, sleep=None, notes=None):
                 _load_rack(live, diff.fix[1], sleep or time.sleep, notes if notes is not None else [])
             elif diff.fix[0] == "load_preset":
                 _load_preset(live, diff.fix[1], sleep or time.sleep)
+            elif diff.fix[0] == "modulate":
+                from . import max_modulator
+                max_modulator.modulate(live.send, sleep=sleep or time.sleep, **diff.fix[1])
             else:
                 _load_plugin(live, diff.fix[1], uris)
         except Exception as error:
@@ -1801,7 +1931,9 @@ def build(spec, send, sleep=None):
         raise Refused(problems)
     applied, failed, notes = [], None, []
     for phase in PHASES:
-        if phase == "automation":
+        if phase == "modulators":
+            todo = [diff for diff in modulator_differences(spec, state, live) if diff.fix]
+        elif phase == "automation":
             todo = [diff for diff in automation_differences(spec, state, live) if diff.fix]
         else:
             todo = [diff for diff in differences(spec, state) if diff.phase == phase and diff.fix]
@@ -1820,6 +1952,11 @@ def build(spec, send, sleep=None):
             skipped.append("automation (the build stopped before it)")
         else:
             found += automation_differences(spec, state, live)
+    if spec["modulators"]:
+        if failed and failed["phase"] != "modulators":
+            skipped.append("modulators (the build stopped before them)")
+        else:
+            found += modulator_differences(spec, state, live)
     if _level_targets(spec):
         skipped.append(LEVELS_NOT_CHECKED)
     if (spec["master"] or {}).get("loudness"):
