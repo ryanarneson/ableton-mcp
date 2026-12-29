@@ -958,7 +958,8 @@ def _read_clips(spec, state, live):
 
 def _clip_differences(track, where, detail, tempo):
     listed = detail.get("clips") or {}
-    target = dict(_address(detail["row"]), target_id=detail["row"].get("target_id"))
+    # Arrangement clips live on regular tracks only; the clip command takes no track_type.
+    target = {"track_index": detail["row"]["track_index"], "target_id": detail["row"].get("target_id")}
     for want in _clips_wanted(track, tempo):
         label = "%s / clip '%s'" % (where, want["name"])
         if "error" in listed:

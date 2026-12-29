@@ -546,6 +546,10 @@ class FakeSet:
                 "clip_count": len(clips), "clips": [self._clip_record(clip, index) for index, clip in enumerate(clips)]}
 
     def _do_edit_arrangement_clip(self, params):
+        # As the script: Arrangement clips are on regular tracks only, so the command takes no track_type.
+        unknown = set(params) - {"action", "track_index", "target_id", "expected_track_name", "start_time", "length", "name", "notes"}
+        if unknown:
+            raise RuntimeError("create does not take: %s" % ", ".join(sorted(unknown)))
         track = self._at(params, True)
         assert params["action"] == "create" and track["kind"] == "midi"
         start, end = float(params["start_time"]), float(params["start_time"]) + float(params["length"])
