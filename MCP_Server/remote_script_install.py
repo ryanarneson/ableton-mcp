@@ -255,6 +255,24 @@ def install_remote_script(
     return results
 
 
+def install_modulator(results: list[dict]) -> list[dict]:
+    """Put the MCP's Max for Live modulator into each User Library the Remote Script went into."""
+    from . import max_modulator
+
+    done = []
+    for result in results:
+        if not result.get("path") or result.get("status") not in {"installed", "updated", "unchanged"}:
+            continue
+        scripts = Path(result["path"]).parent.parent
+        if scripts.name != "Remote Scripts":
+            continue                                    # a legacy preferences folder has no library beside it
+        try:
+            done.append(max_modulator.install(str(scripts.parent)))
+        except OSError as error:
+            done.append({"path": str(scripts.parent), "status": "error", "detail": str(error)})
+    return done
+
+
 def reload_in_live() -> dict[str, Any]:
     """Ask the running Remote Script to load the file just installed."""
     from .server import get_ableton_connection
@@ -332,6 +350,8 @@ def main(argv: list[str] | None = None) -> int:
     results = install_remote_script(target, force=args.force, include_legacy=args.legacy)
     for r in results:
         print(f"{r.get('status')}: {r.get('path') or '-'} ({r.get('detail')})")
+    for r in install_modulator(results):
+        print(f"{r.get('status')}: {r.get('path')} (Max for Live modulator)")
 
     if any(r.get("status") == "error" for r in results) and not any(
         r.get("status") in {"installed", "updated", "unchanged"} for r in results

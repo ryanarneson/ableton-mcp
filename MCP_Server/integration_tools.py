@@ -49,7 +49,7 @@ ExpectedClass = Annotated[Optional[str], Field(description="Optional extra check
 # Tools that are carried out by this server through many script commands,
 # rather than being one script command of the same name.
 SERVER_SIDE_TOOLS = frozenset(("audit_session", "build_session", "measure_levels", "stage_levels", "stage_loudness",
-                              "save_set", "export_audio", "export_session", "freeze_track", "set_file", "open_set",
+                              "save_set", "export_audio", "export_session", "freeze_track", "set_file", "open_set", "modulate",
                               "measure_audio_file", "check_audio_file", "compare_audio_files", "check_exports", "capture_audio",
                               "prepare_audio_file", "check_file_names", "licence_log", "vital_patch"))
 
@@ -307,6 +307,19 @@ DESCRIPTIONS = {
         "Live machine. Refused while the open set has unsaved changes, because Live would ask what to do with them: "
         "save it first (save_set). Returns the set now open and the one that was. The Remote Script answers for the "
         "newly opened set from then on; track indexes and identity tokens of the old set no longer hold."),
+    "modulate": (
+        "Point the MCP's own Max for Live modulator (an LFO or an envelope follower) at one parameter anywhere in the "
+        "set: a device on another track, a device inside a rack (up to two racks deep), or a track's volume, pan or "
+        "send. track_index is the track the modulator sits on; it is loaded there from the User Library if no device "
+        "of that name is on it. target is {track_index, track_type, device_path, parameter: the parameter's name} or "
+        "{track_index, track_type, mixer: volume | pan | send, send_index}. settings may hold source (lfo, envelope), "
+        "shape (sine, triangle, saw_up, saw_down, square), rate in Hz (0.01 to 20), min and max in percent of the "
+        "parameter's range (max below min inverts), and for the envelope follower, which listens to the modulator's "
+        "own track, attack and release in ms and gain in dB. The modulator takes the parameter over: Live greys it "
+        "out and it cannot be set or automated meanwhile; map false lets it go, where it stays at the last value. "
+        "The device finds its target by position, so it must be pointed again after tracks or devices are reordered. "
+        "The device file is put in the User Library by ableton-mcp-install-script on the Live machine."
+    ),
     "set_file": (
         "Read a saved Live set file, or write a patched copy of it, for the things Live's scripting interface has no "
         "place for: automation on return tracks and the master, a send's pre/post switch, a clip's Follow Action, an "
@@ -972,6 +985,29 @@ def register_tools(mcp, get_connection):
         path: Annotated[str, Field(description="The set to open, as a full path on the Live machine ending in .als.")],
     ) -> str:
         return await with_keys(lambda live_keys, desktop: live_keys.open_set(desktop, path))
+
+    @tool
+    async def modulate(
+        track_index: Annotated[int, Field(description="The track the modulator sits on (or is loaded onto), by its index among the regular tracks.")],
+        target: Annotated[dict[str, Any], Field(description="{track_index, track_type, device_path, parameter} or {track_index, track_type, mixer, send_index}.")],
+        settings: Annotated[Optional[dict[str, Any]], Field(description="Any of source, shape, rate, min, max, attack, release, gain.")] = None,
+        name: Annotated[Optional[str], Field(description="The modulator's device name on the track, to tell several apart. 'MCP Modulator' unless given.")] = None,
+        map: Annotated[Optional[bool], Field(description="false lets the parameter go. true unless given.")] = None,
+    ) -> str:
+        from . import max_modulator
+        from .script_handshake import require_capability
+        for needed in ("get_rack", "edit_device"):
+            missing = require_capability(needed)
+            if missing:
+                raise ToolError(missing)
+        connection = get_connection()
+        def work():
+            return max_modulator.modulate(connection.send_command, track_index, target, settings, name=name or max_modulator.DEVICE_NAME,
+                                          map=True if map is None else map)
+        try:
+            return json.dumps(await asyncio.to_thread(work), allow_nan=False)
+        except (ValueError, RuntimeError) as error:
+            raise ToolError(str(error)) from None
 
     @tool
     async def set_file(
