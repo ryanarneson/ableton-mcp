@@ -50,7 +50,7 @@ ExpectedClass = Annotated[Optional[str], Field(description="Optional extra check
 # rather than being one script command of the same name.
 SERVER_SIDE_TOOLS = frozenset(("audit_session", "build_session", "measure_levels", "stage_levels",
                               "measure_audio_file", "check_audio_file", "compare_audio_files", "check_exports", "capture_audio",
-                              "prepare_audio_file", "check_file_names", "licence_log"))
+                              "prepare_audio_file", "check_file_names", "licence_log", "vital_patch"))
 
 # prepare_audio_file: the function in ears.prepare, what it reads, and the fields that go with it (the first ones are needed).
 PREPARE_ACTIONS = {
@@ -208,6 +208,20 @@ DESCRIPTIONS = {
         "position from 0 to 1; equal_parts pads every part to the longest). A field that does not belong to the action is "
         "refused. Files are on the machine running the MCP server; a source or result is limited to about half an hour "
         "of 48 kHz stereo. Returns the new file's path, format, length and peak."),
+    "vital_patch": (
+        "Read or write a preset file (.vital) of the Vital synthesiser, in the units a person reads. read returns the "
+        "preset at path: each oscillator, filter, envelope and LFO, the voice settings and the modulations. write makes a "
+        "new preset at path from base (a preset saved from Vital, never changed) and patch, an object with any of: "
+        "osc_1..3 {on, level (0 to 1 or '30%') or level_db, transpose, tune_cents, pan, unison_voices, unison_detune, "
+        "stereo_spread, phase_deg, random_phase, wave_frame, wavetable (path of a .vitaltable)}; filter_1..2 {on, model, "
+        "style '12dB'|'24dB', blend lowpass|bandpass|highpass, cutoff_hz or cutoff (knob position), resonance, drive_db, "
+        "mix, keytrack}; env_1..6 {attack_s, decay_s, sustain, release_s, delay_s, hold_s}; lfo_1..8 {rate_hz, shape "
+        "sine|triangle, sync}; voice {polyphony, glide_s, glide_always, legato, volume_db, transpose, tune_cents, "
+        "pitch_bend_range}; modulations [{source, destination, amount, bipolar}] with Vital's own names (lfo_1, env_2, "
+        "macro_control_1; filter_1_cutoff, osc_1_level) and amount as the part of the destination's range, -1 to 1; "
+        "settings {name: number} for anything else, on Vital's own scale. What the patch does not name stays as the base "
+        "has it. Vital's slowest LFO is 0.0078 Hz. Nothing is written over a file unless replace is true. Files are on "
+        "the machine running the MCP server; Live is not involved, and the preset is then chosen in Vital's own browser."),
     "check_file_names": (
         "Hold the audio files of a folder against a naming convention. allow lists the patterns a name may have (* any "
         "run of characters, ? any one character; capitals count; without an extension the pattern is held against the "
@@ -982,6 +996,29 @@ def register_tools(mcp, get_connection):
         except ValueError as error:
             raise ToolError(str(error)) from None
         return json.dumps(report, allow_nan=False)
+
+    @tool
+    async def vital_patch(
+        action: Annotated[Literal["read", "write"], Field(description="read a preset, or write a new one.")],
+        path: Annotated[str, Field(description="Absolute path of the .vital file to read, or to write.")],
+        base: Annotated[Optional[str], Field(description="write: absolute path of a preset saved from Vital to start from.")] = None,
+        patch: Annotated[Optional[dict[str, Any]], Field(description="write: what to change, e.g. {\"osc_1\": {\"level\": \"100%\"}, \"voice\": {\"polyphony\": 1}}.")] = None,
+        replace: Annotated[bool, Field(description="write: write over the file if it exists.")] = False,
+    ) -> str:
+        from . import vital_patch as vital
+        path = _absolute(path)
+        try:
+            if action == "read":
+                for name, value in (("base", base), ("patch", patch), ("replace", replace or None)):
+                    if value is not None:
+                        raise ToolError(f"{name} does not go with read.")
+                return json.dumps(vital.read(path), allow_nan=False)
+            for name, value in (("base", base), ("patch", patch)):
+                if value is None:
+                    raise ToolError(f"write needs {name}. Nothing was written.")
+            return json.dumps(vital.write(_absolute(base, "base"), path, patch, replace=replace), allow_nan=False)
+        except ValueError as error:
+            raise ToolError(str(error)) from None
 
     @tool
     async def check_file_names(
