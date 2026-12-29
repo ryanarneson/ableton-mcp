@@ -128,3 +128,62 @@ For every numbered check: the command, the exact output, and pass or fail. For a
 - what is left in Live and on disk to delete: the scratch tracks, `/tmp/mcp-copy Project`, `/tmp/mcp-export.wav`, the smoke test track.
 
 Add the findings to this file under a heading `## Results`, with the date, and commit it.
+
+## Results
+
+2026-12-29, macOS 26.6.2, Live 12 Suite, script 1.19.0, branch `mac-driver-fix`. The scratch set was `rka-test` (the user chose it), in `/Users/rarneson/Threshold_T4_v01 Project`.
+
+### Before you start
+
+`uv run --all-extras --with pytest pytest -q`: **failed** on the Mac, `1 failed, 1988 passed, 2 skipped`. The failure was `tests/test_source_file_records.py::test_a_file_named_otherwise_is_listed`: it made `TXR_Cold.wav` and `txr_cold.wav` in one folder, which are one file on a Mac's disk. The code was right; the test now uses `txr_warm.wav`. After the fixes below the suite is `1992 passed, 2 skipped`.
+
+### Part 1
+
+- `uv run ableton-mcp-install-script --reload`: pass. `unchanged: .../Remote Scripts/AbletonMCP/__init__.py (script_version=1.19.0)` and `unchanged: .../Presets/Audio Effects/Max Audio Effect/MCP Modulator.amxd (Max for Live modulator)`.
+- Live was restarted by the user with `rka-test` open.
+- `uv run python scripts/smoke_live.py --write`: pass. Every line `ok`, `Remote Script version matches: 1.19.0, 88 capabilities`, `MCP tools registered: 96 tools`, ends `PASSED`. Clean-up: `NOT deleted (Safety policy refuses delete)`.
+
+### Part 2
+
+| # | Command | Output | Result |
+|---|---------|--------|--------|
+| 1 | `live_keys look` | `rka-test* - Ableton Live` with unsaved changes, `rka-test - Ableton Live` without | pass |
+| 2 | `live_keys save` | `{"saved": true, "set": "rka-test"}`; `look` then shows no star | pass |
+| 3 | `live_keys freeze 30` | `{"track": "MCP freeze (delete me)", "track_index": 29, "action": "freeze", "is_frozen": true, "target_id": "306f..."}` | pass |
+| 4 | `live_keys unfreeze 30` | the same with `"action": "unfreeze", "is_frozen": false` | pass |
+| 5 | `live_keys copy /tmp/mcp-copy.als` | first `refused: the Save a Copy dialog did not open; nothing more was done`, the panel left open; after the fix `{"saved": true, "set": "rka-test", "file": "/tmp/mcp-copy Project/mcp-copy.als", "copy": true}`, `rka-test` still open | pass after a fix |
+| 6 | `live_keys flatten 31` | `{"track": "MCP flatten (delete me)", "track_index": 30, "action": "flatten", "is_frozen": false, "target_id": "222a...", "devices_removed": ["Operator", "Production Channel Strip"]}`; the track is now an audio track with no devices, in the same place | pass |
+| 7 | the export of 8 beats to `/tmp/mcp-export.wav` | `Refused: Live is still exporting after 80 s, or the file did not appear at /tmp/mcp-export.wav`. Live had exported: it wrote `/tmp/mcp-export.wav.aif` (882054 bytes), because the export dialog's File Type on this Mac is AIFF | the driver works; **no WAV until File Type is set to WAV by hand**, not run again |
+| 8 | `open_set` on the copy, then on `rka-test.als` | `{'opened': True, 'set': 'mcp-copy', 'file': '/tmp/mcp-copy Project/mcp-copy.als', 'was': 'rka-test'}`, and back: `{'opened': True, 'set': 'rka-test', 'file': '/Users/rarneson/Threshold_T4_v01 Project/rka-test.als', 'was': 'mcp-patched'}` | pass |
+
+What was seen of the things to watch for:
+
+- **Menu labels.** All nine were found as the driver spells them (or with `…`); no refusal named a label.
+- **Dialog titles.** The export dialog was found by `Export Audio/Video`. A file panel is a window of its own (subrole `AXDialog`), not a sheet, titled just `Save` (identifier `save-panel`; the open panel `open-panel`). What it is for stands in a static text with the identifier `_messageTextField`, e.g. `Save a Copy:`. `look` now reports it as `Save (Save a Copy:)`, which the shared code's waits match for Save a Copy, the export's `Save Audio File As` and `Open Document`. Freeze and bounce finished before a progress window was seen by `look`.
+- **The save panel.** Cmd+Shift+G opens a sheet (`GoToWindow`) with one text field (`PathTextField`); setting its value and pressing Return goes there. The name field (`saveAsNameTextField`) and the buttons (`OKButton`, `CancelButton`) are inside a split group of the panel, not directly in it, so the old script could not have found them. An open panel has no name field: the script puts the whole path into Go to Folder and clicks the default button.
+- **Freeze from the Session view.** After check 3 only `MCP freeze (delete me)` was frozen among the 15 tracks that could be read. The 16 tracks inside folded groups (indexes 11 to 26) could not be read (`select_track` answers `The given Track is invisible`), so they were not checked.
+- **Message boxes.** Live showed none.
+
+### Part 3
+
+- **The Max modulator**: pass. Two audio tracks were added at the end (indexes 31 and 32, so the set's own tracks kept their places), `Utility` on 31 at device path `[1]` (the default track here starts with a `Production Channel Strip`). `modulate(c.send_command, 32, {'track_index': 31, 'device_path': [1], 'parameter': 'Balance'}, {'rate': 2, 'min': 25, 'max': 75})` answered `"loaded": true, "mapped": true, "verified": true` at the first try. Balance read six times: -0.421, 0.493, -0.353, 0.083, 0.211, -0.464, with `is_enabled` false.
+- **Rack presets**: not run, no hand-saved source presets on the Mac.
+- **Set-file patching**: pass. `patch_file` answered `{'written': '/tmp/mcp-copy Project/mcp-patched.als', 'changes': ["automation on master 'Main' volume: 2 points, beats 0 to 8"]}`. `open_set` opened it with no dialog, and the master volume read -12.0 dB at beat 0, -8.998 dB at beat 4, -6.0 dB at beat 8.
+
+### Fixes
+
+- `1ccf7fd` test: the capitals check used two names that are one file on a Mac's disk.
+- `8ef49e8` fix: on the Mac a file panel is titled 'Save', says what it is for in its message, and keeps its fields in a split group.
+- `2d5c2fb` fix: an export that Live wrote as another file type is said at once, with the file it wrote (shared code; the test is offline only, the refusal was not run against Live).
+
+### Not run
+
+- Check 7 with File Type on WAV. Set it once by hand in File > Export Audio/Video and run the check again; delete `/tmp/mcp-export.wav.aif` or use another name.
+- Rack and device presets (no sources on the Mac).
+- Opening Max's window: the modulator worked, so there was nothing to read there.
+
+### Left to delete
+
+- In `rka-test`: tracks 28 and 29 `MCP smoke test` (the first was there before this run), 30 `MCP freeze (delete me)`, 31 `MCP flatten (delete me)`, 32 `MCP mod target (delete me)`, 33 `MCP mod host (delete me)` (numbers as Live counts, from 1). The last two were added after the last save; the set has unsaved changes.
+- In `/Users/rarneson/Threshold_T4_v01 Project`: `Samples/Processed/Freeze/Freeze MCP freeze (delete me) ...wav` and `Samples/Processed/Bounce/Bounce MCP flatten (delete me) ...wav`, with their `.asd` files, and the backups Live made in `Backup/`.
+- On disk: `/tmp/mcp-copy Project` (holds `mcp-copy.als` and `mcp-patched.als`), `/tmp/mcp-export.wav.aif` and `/tmp/mcp-export.wav.aif.asd`. There is no `/tmp/mcp-export.wav`.

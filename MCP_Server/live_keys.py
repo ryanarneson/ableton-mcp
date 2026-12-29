@@ -13,8 +13,8 @@ Every step looks at what Live shows before the next one. Anything unexpected
 stops the sequence and is left for the user, with the window named.
 
 Tried on Windows with Live 12.4.1 (also from WSL, through powershell.exe).
-The Mac driver is written from Apple's documented interfaces and has not been
-run against Live yet.
+The Mac driver was tried on macOS 26 with Live 12 Suite (docs/mac-test.md has
+the results).
 """
 import base64
 import glob
@@ -475,7 +475,8 @@ class WindowsDesktop:
 # System Events' accessibility calls, through osascript. Every text (menu labels, folder, file name) reaches the
 # script as an argument, never as part of it, and is set into a field, never typed. Needs the program that runs
 # this (Terminal, or Claude) to be allowed under System Settings > Privacy & Security > Accessibility.
-# Written from the documented interface; not yet run against Live on a Mac.
+# Tried against Live 12 Suite on macOS 26: a file panel there is a window titled "Save" or "Open", known by its
+# identifier (save-panel, open-panel), with its fields inside a split group.
 
 _MAC_WINDOWS = """
 on liveWindows()
