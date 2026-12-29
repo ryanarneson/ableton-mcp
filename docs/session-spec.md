@@ -173,7 +173,9 @@ Notes:
 - A third-party plugin's parameter can only be mapped if it was Configured in Live before the rack was saved. Save a preset with the disk icon and Enter; saving the set does not update it.
 - A text value is found by loading the rack, setting the macro and reading its position back, then writing the file again with the variations. An instrument rack is then loaded over itself, so the rack on the track has the variations with their names. An effect rack is not loaded twice (that would add a second one): its variations are stored through Live, which cannot name them, and the names are in the preset file only. The report says so.
 - A rack that is already on the track is not rebuilt. If it holds another number of variations than the spec, that is reported; delete the rack and build again.
-- The mappings and variation values of a rack already on the track are not compared with the spec.
+- Live cannot be asked what a macro is mapped to, so a rack on the track is compared by what it was built from: every preset the builder writes carries a stamp of the spec's definition (source, macros, variations, chains, plugin patches) in the rack's info text. When the spec's rack changes afterwards, an audit reports its `definition` as differing. A build then rebuilds an **instrument rack** and loads it in the old one's place (the old one is first renamed "... (being replaced)"). An effect rack is reported and left, because loading it again would add a second one: delete it in Live and build again.
+- A rack with no stamp (built before stamps, or by hand) is never rebuilt on this ground. A macro the spec names that the rack on the track does not have is reported.
+- What you change by hand in a rack on the track is not seen, and a rebuild replaces it.
 - A rack holding large plugins can take most of a minute to load.
 
 ## What only the set file can hold

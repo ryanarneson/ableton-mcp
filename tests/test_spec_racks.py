@@ -84,7 +84,7 @@ def test_an_effect_rack_keeps_one_copy_and_stores_its_variations_in_live(live):
 
 def test_a_rack_without_variations_is_just_mapped_and_loaded(live):
     assert build(live, spec({"rack": SOURCE, "name": "Plain", "macros": MACROS}))["complete"]
-    assert rack_on(live)[0]["variations"] == [] and len(live.commands("rack_preset")) == 2   # the check that it is there, then the write
+    assert rack_on(live)[0]["variations"] == [] and len([p for _, p in live.commands("rack_preset") if p["action"] == "write"]) == 1
 
 
 def test_a_missing_saved_rack_stops_the_build_before_any_write(live):

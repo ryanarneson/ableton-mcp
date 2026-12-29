@@ -967,6 +967,8 @@ def read_state(spec, live):
             where = dict(_address(detail["row"]), device_path=chain[position]["device_path"])
             if device.get("properties") or device.get("variations"):
                 extra.append((detail["properties"], index, ("get_device_properties", where)))
+            if "rack" in device:
+                extra.append((detail.setdefault("built", {}), index, ("rack_preset", {"action": "read", "source": _built_preset(device)})))
             if device.get("sidechain"):
                 extra.append((detail["sidechain"], index, ("get_device_routing", where)))
     for (holder, index, _), answer in zip(extra, live.read([read for _, _, read in extra])):
@@ -1346,6 +1348,25 @@ def differences(spec, state):
                                              device_id=_From(1, "target_id")))], "inserted")
                 continue
             placed.append(position)
+            if "rack" in device:
+                # Live cannot be asked what a macro is mapped to. The preset the builder wrote says what it was built from.
+                stamp = (detail.get("built", {}).get(index) or {}).get("stamp")
+                if stamp and stamp != _rack_stamp(device):
+                    if chain[position].get("class_name") == "InstrumentGroupDevice":
+                        yield _Diff("devices", label, "definition", "as the spec gives it", "as an earlier spec gave it",
+                                    ("load_rack", dict(target, rack=device, replaces={"device_path": chain[position]["device_path"],
+                                                                         "target_id": chain[position].get("target_id")})),
+                                    "rebuilt from the saved rack and loaded in its place")
+                        continue                    # its settings are read again once it is rebuilt
+                    yield _Diff("devices", label, "definition", "as the spec gives it", "as an earlier spec gave it",
+                                reason="the spec's rack has changed since this one was built, and loading it again would put a "
+                                       "second rack on the track: delete the rack in Live and build again")
+                held = [parameter.get("name") for parameter in chain[position].get("parameters", [])]
+                for macro in device.get("macros", []):
+                    if macro["name"] not in held:
+                        yield _Diff("settings", label, "macro", macro["name"], None,
+                                    reason="the rack on the track has no macro of that name: it was changed in Live or built from "
+                                           "another definition. Delete the rack and build again")
             on_device = set(key[2:] for key in mine if len(key) == 4 and key[:2] == (track["name"], "device"))
             for diff in _device_settings(device, label, chain[position], detail["properties"].get(index),
                                          detail["sidechain"].get(index), target, on_device):
@@ -1523,6 +1544,19 @@ def _load_plugin(live, fix, uris):
         raise RuntimeError("the plugin was sent to Live but %d new devices appeared on the track" % len(fresh))
 
 
+def _rack_stamp(rack):
+    """A mark of the definition a rack's preset is written from, kept in the preset's info text: a later run
+    knows by it whether the spec's rack has changed since, which Live itself cannot be asked."""
+    import hashlib
+    parts = dict((key, rack[key]) for key in ("rack", "macros", "variations", "chains", "plugins") if rack.get(key))
+    return "ableton-mcp " + hashlib.sha1(json.dumps(parts, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+
+def _built_preset(rack):
+    """Where the builder writes a spec rack's preset: beside its source, under the rack's name."""
+    return rack["rack"].rsplit("/", 1)[0] + "/" + rack["name"] + ".adg"
+
+
 def _load_one(live, address, uri):
     """Load a browser item onto a track and return the one new device."""
     before = live.send("get_device_chain", dict(address))
@@ -1583,7 +1617,7 @@ def _load_rack(live, fix, sleep, notes):
     variations = rack.get("variations", [])
     direct = all(not isinstance(value, str) for variation in variations for value in variation["macros"].values())
     def write(found=None):
-        fields = {"action": "write", "source": rack["rack"], "name": rack["name"], "replace": True}
+        fields = {"action": "write", "source": rack["rack"], "name": rack["name"], "replace": True, "stamp": _rack_stamp(rack)}
         if rack.get("macros"):
             fields["macros"] = rack["macros"]
         if rack.get("plugins"):
@@ -1606,6 +1640,12 @@ def _load_rack(live, fix, sleep, notes):
         sleep(1.5)
     if uri is None:
         raise RuntimeError("Live's browser did not list %s within 30 seconds of it being written" % written["path"])
+    if fix.get("replaces"):
+        # The rack on the track is an older build of this one. A rack loaded over one that looks the same gives
+        # Live's side nothing to observe, so the old one is renamed first: the new one is then known by its name,
+        # and if the load fails the rack left on the track is plainly the old one and is replaced on the next run.
+        live.send("edit_device", dict(address, target_id=fix["target_id"], action="rename", name=rack["name"] + " (being replaced)",
+                                      device_path=fix["replaces"]["device_path"], device_id=fix["replaces"]["target_id"]))
     device = _load_one(live, address, uri)
     if not variations or direct:
         return

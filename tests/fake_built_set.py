@@ -401,6 +401,8 @@ class FakeSet:
         made = {"kind": source["kind"], "macros": copy.deepcopy(params.get("macros") or source["macros"]),
                 "chains": copy.deepcopy(params.get("chains") or source.get("chains", [])),
                 "variations": copy.deepcopy(params.get("variations") or source["variations"])}
+        if params.get("stamp"):
+            made["stamp"] = params["stamp"]
         if path not in self.rack_files:
             self._unlisted = self.browser_lag
         self.rack_files[path] = made

@@ -716,6 +716,31 @@ def _preset_device_name(node):
     return node.value("UserName", "") or node.value("Name", "")
 
 
+# ── A rack preset's stamp ─────────────────────────────────────────────────────
+# A line of text the writer leaves in the rack's own info text (its Annotation), to say what the preset was built
+# from. Live shows it as the device's info text and otherwise ignores it.
+
+_RACK_ANNOTATION = re.compile(r'(<Annotation Value=")([^"]*)(" />)')
+_RACK_STAMP = re.compile(r"^[A-Za-z0-9 ._:-]{1,120}$")
+
+
+def rack_preset_stamp(text):
+    found = _RACK_ANNOTATION.search(text)
+    return _xml_value(found.group(2)) if found else ""
+
+
+def stamp_rack_preset(text, stamp):
+    """The preset with `stamp` as the info text of its outermost rack."""
+    if not isinstance(stamp, str) or not _RACK_STAMP.match(stamp):
+        raise ValueError("stamp must be 1 to 120 letters, digits, spaces or . _ : -")
+    if _RACK_ANNOTATION.search(text):
+        return _RACK_ANNOTATION.sub(lambda found: found.group(1) + stamp + found.group(3), text, count=1)
+    name = re.search(r'([ \t]*)<UserName Value="[^"]*" />(\r?\n)', text)
+    if not name:
+        raise ValueError("That preset has no place for a stamp")
+    return text[:name.end()] + name.group(1) + '<Annotation Value="%s" />' % stamp + name.group(2) + text[name.end():]
+
+
 # ── Files in a Max for Live device's preset ─────────────────────────────────
 
 DEVICE_PRESET_KINDS = {"MxDeviceAudioEffect": "audio_effect", "MxDeviceInstrument": "instrument", "MxDeviceMidiEffect": "midi_effect"}
@@ -5866,7 +5891,7 @@ class AbletonMCP(ControlSurface):
         action = params.get("action")
         if action not in ("read", "write"):
             raise ValueError("action must be read or write")
-        if set(params) - ({"action", "source"} | ({"name", "macros", "variations", "chains", "replace", "plugins"} if action == "write" else set())):
+        if set(params) - ({"action", "source"} | ({"name", "macros", "variations", "chains", "replace", "plugins", "stamp"} if action == "write" else set())):
             raise ValueError("Unknown rack preset field")
         if action == "write":
             name = params.get("name")
@@ -5889,7 +5914,7 @@ class AbletonMCP(ControlSurface):
                 raise ValueError("%s cannot be read as a preset: %s" % (relative, error))
         source, parts, text = text_of(params.get("source"))
         if action == "read":
-            return describe_rack_preset(text)
+            return dict(describe_rack_preset(text), stamp=rack_preset_stamp(text))
         relative = "/".join(parts[:-1] + [name + ".adg"])
         target, _ = self._preset_file(relative, False)
         if os.path.normcase(target) == os.path.normcase(source):
@@ -5911,6 +5936,8 @@ class AbletonMCP(ControlSurface):
             mapped, patched = patch_rack_plugins(mapped, plugins)
         if (chains is None and plugins is None) or params.get("macros") or params.get("variations"):
             mapped = map_rack_preset(mapped, params.get("macros"), params.get("variations"))
+        if "stamp" in params:
+            mapped = stamp_rack_preset(mapped, params["stamp"])
         described = describe_rack_preset(mapped)              # it must still read as a preset
         if os.path.exists(target) and not params.get("replace", False):
             raise ValueError("%s already exists; pass replace to write over it" % relative)
