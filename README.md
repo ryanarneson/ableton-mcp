@@ -384,7 +384,11 @@ Once the config file has been set on Claude, and the remote script is running in
 - Measure an exported file of any length: loudness (LUFS), loudness range, true peak, format, silence, stereo image and band balance; hold it against the spec's expectations for that export; compare it with a reference at matched loudness (`measure_audio_file`, `check_audio_file`, `compare_audio_files`, `check_exports`, or `ableton-mcp-audio` and `ableton-mcp-session exports` from a terminal)
 - Record a stretch of the set onto an audio track and measure it, with no audio routing outside Live (`capture_audio`)
 - Prepare audio files without Live: extreme stretch in the PaulXStretch manner, tape-style pitch-down, impulse responses, true silence, joined files for granular sources, reverse and normalise (`prepare_audio_file`, or `ableton-mcp-audio` from a terminal; see [docs/audio-preparation.md](docs/audio-preparation.md))
+- Write patches for the Vital synthesiser from a description in Hz, seconds, dB and cents: as a preset file, or straight into a saved rack so the patch loads with it (`vital_patch`, `rack_preset`, `ableton-mcp-vital`; see [docs/vital-patches.md](docs/vital-patches.md))
 - Hold a folder of files to a naming convention, and keep a licence log of third-party recordings that says what stands in the way of a release (`check_file_names`, `licence_log`)
+- Save and export by keys (Windows): `save_set`, `export_audio` and `export_session` (or `ableton-mcp-session export`) drive Live's own save key and export dialog; a spec's export can name its stretch of the Arrangement
+- Groups in a session spec: a group is made as a copy of a seed group kept in the template, and its tracks are created inside it
+- Set the master to a loudness target: a spec gives the master a LUFS figure or range, and `stage_loudness` (or `ableton-mcp-session loudness --set`) records a stretch inside Live, measures it, turns the master's gain device and records again to confirm
 - Set levels to a measured target: a spec gives each track a peak to reach, and `stage_levels` (or `ableton-mcp-session levels --set`) turns its gain device until the meter reads it
 - `get_changes`: what changed in the set since the last look, including edits made by hand in Live
 

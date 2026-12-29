@@ -49,7 +49,7 @@ EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.17.0"
+SCRIPT_VERSION = "1.18.0"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -114,6 +114,7 @@ ROUTING_FIELDS = (("input_type", "input_routing_type"), ("input_channel", "input
 INTEGRATION_COMMANDS = {
     "get_transport": ("_cmd_get_transport", False),
     "set_song_settings": ("_cmd_set_song_settings", True),
+    "set_arrangement_loop": ("_cmd_set_arrangement_loop", True),
     "jump_to_cue": ("_cmd_jump_to_cue", True),
     "stop_all_clips": ("_cmd_stop_all_clips", True),
 
@@ -836,6 +837,163 @@ def _preset_variations(rack):
                   for index in range(RACK_PRESET_MACROS) if snapshot.value("MacroHasValue.%d" % index) == "true"]
         found.append({"name": _xml_plain(snapshot.value("SnapshotName", "")), "values": values})
     return found
+
+
+# ── a plugin's own state inside a rack preset ────────────────────────────────
+# Live keeps a third-party plugin's state in the preset as hex, 80 characters
+# a line. Vital's state is its preset, JSON, inside the wrapper JUCE puts
+# round a VST3 state: "VstW", a header, then a VST2-style bank chunk ("CcnK",
+# its size, "FBCh", the plugin's four-letter code "Vita", 128 spare bytes, the
+# size of what follows), the JSON, and a closing block that is kept as it is.
+# Seen in files saved by Live 12.4.1 with Vital 1.5.5.
+
+_VITAL_SINE = {"name": "Sin", "num_points": 3, "points": [0.0, 1.0, 0.5, 0.0, 1.0, 1.0], "powers": [0.0, 0.0, 0.0], "smooth": True}
+_VITAL_TRIANGLE = {"name": "Triangle", "num_points": 3, "points": [0.0, 1.0, 0.5, 0.0, 1.0, 1.0], "powers": [0.0, 0.0, 0.0], "smooth": False}
+
+
+def _plain_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and not math.isnan(value) and not math.isinf(value)
+
+
+def vital_state_parts(state):
+    """(bytes before the JSON's size, the preset, bytes after the JSON) of Vital's state, or ValueError."""
+    import struct
+    wrong = ValueError("This plugin's stored state is not laid out as Vital's is; nothing was written")
+    if state[:4] != b"VstW":
+        raise ValueError("That plugin is not Vital; only Vital's own state can be written")
+    if len(state) < 180:
+        raise wrong
+    start = 8 + struct.unpack(">I", state[4:8])[0]
+    if state[start:start + 4] != b"CcnK" or state[start + 8:start + 12] != b"FBCh":
+        raise wrong
+    if state[start + 16:start + 20] != b"Vita":
+        raise ValueError("That plugin is not Vital; only Vital's own state can be written")
+    size_at = start + 156
+    chunk = state[size_at + 4:]
+    if struct.unpack(">I", state[start + 4:start + 8])[0] != len(state) - start - 8 or struct.unpack(">I", state[size_at:size_at + 4])[0] != len(chunk):
+        raise wrong
+    end = chunk.find(b"\x00")
+    if end < 0:
+        raise wrong
+    try:
+        preset = json.loads(chunk[:end].decode("utf-8"))
+    except ValueError:
+        raise wrong
+    if not isinstance(preset, dict) or not isinstance(preset.get("settings"), dict):
+        raise wrong
+    return state[:size_at], preset, chunk[end:]
+
+
+def vital_state_built(head, preset, tail):
+    import struct
+    start = 8 + struct.unpack(">I", head[4:8])[0]
+    chunk = json.dumps(preset, separators=(",", ":")).encode("utf-8") + tail
+    body = head[start + 8:] + struct.pack(">I", len(chunk)) + chunk
+    return head[:start + 4] + struct.pack(">I", len(body)) + body
+
+
+def apply_vital_changes(preset, changes):
+    """Changes as MCP_Server.vital_patch.compile_patch makes them, put onto a
+    Vital preset. Everything is checked before anything is changed. Returns
+    (number of settings changed, modulation slots used)."""
+    if not isinstance(changes, dict) or set(changes) - {"settings", "modulations", "lfo_shapes", "wavetables"}:
+        raise ValueError("Unknown field in a Vital patch; it holds settings, modulations and lfo_shapes")
+    if changes.get("wavetables"):
+        raise ValueError("A wavetable cannot be written into a rack from here; choose it in the rack you save as the source")
+    settings = preset["settings"]
+    wanted = dict(changes.get("settings") or {})
+    shapes = dict(changes.get("lfo_shapes") or {})
+    said = changes.get("modulations") or []
+    if not wanted and not shapes and not said:
+        raise ValueError("The Vital patch changes nothing")
+    for key, value in wanted.items():
+        if not _plain_number(value):
+            raise ValueError("Vital setting %s must be a number" % key)
+        if not _plain_number(settings.get(key)):
+            raise ValueError("%s is not a number setting of the Vital in this rack" % key)
+    table, used = settings.get("modulations"), []
+    if said:
+        if not isinstance(said, list) or not isinstance(table, list):
+            raise ValueError("modulations must be a list, and the Vital in this rack must have a modulation table")
+        table = [dict(row) if isinstance(row, dict) else {"source": "", "destination": ""} for row in table]
+        for entry in said:
+            if not isinstance(entry, dict) or set(entry) - {"source", "destination", "amount", "bipolar"}:
+                raise ValueError("A modulation is {source, destination, amount} and optionally bipolar")
+            source, destination, amount = entry.get("source"), entry.get("destination"), entry.get("amount")
+            if not isinstance(source, str) or not source or not isinstance(destination, str) or not _plain_number(settings.get(destination)):
+                raise ValueError("%r is not a setting of the Vital in this rack that can be modulated" % (destination,))
+            if not _plain_number(amount) or not -1.0 <= amount <= 1.0 or not isinstance(entry.get("bipolar", False), bool):
+                raise ValueError("A modulation's amount must be a number from -1 to 1, and bipolar true or false")
+            slot = next((i for i, row in enumerate(table) if row.get("source") == source and row.get("destination") == destination), None)
+            if slot is None:
+                slot = next((i for i, row in enumerate(table) if not row.get("source") and not row.get("destination")), None)
+                if slot is None:
+                    raise ValueError("The Vital in this rack has no free modulation slot left")
+                table[slot] = {"source": source, "destination": destination}
+                wanted["modulation_%d_bipolar" % (slot + 1)] = 0.0
+                wanted["modulation_%d_bypass" % (slot + 1)] = 0.0
+            wanted["modulation_%d_amount" % (slot + 1)] = float(amount)
+            if "bipolar" in entry:
+                wanted["modulation_%d_bipolar" % (slot + 1)] = 1.0 if entry["bipolar"] else 0.0
+            used.append({"slot": slot + 1, "source": source, "destination": destination})
+    for number, shape in shapes.items():
+        if shape not in ("sine", "triangle") or not str(number).isdigit() or not isinstance(settings.get("lfos"), list) \
+                or not 1 <= int(number) <= len(settings["lfos"]):
+            raise ValueError("lfo_shapes names an LFO of the Vital in this rack and 'sine' or 'triangle'")
+    changed = len([key for key, value in wanted.items() if settings.get(key) != float(value)])
+    for key, value in wanted.items():
+        settings[key] = float(value)
+    if used:
+        settings["modulations"] = table
+    for number, shape in shapes.items():
+        settings["lfos"][int(number) - 1] = dict(_VITAL_SINE if shape == "sine" else _VITAL_TRIANGLE)
+    return changed, used
+
+
+def patch_rack_plugins(text, plugins):
+    """The preset with a plugin's own state rewritten. plugins is a list of
+    {"device": path as describe_rack_preset gives it, "vital": changes}.
+    Returns (the new text, what was done to each)."""
+    import binascii
+    if not isinstance(plugins, list):
+        raise ValueError("plugins must be a list")
+    if not plugins:
+        raise ValueError("Give at least one plugin to write")
+    lines = text.split("\n")
+    top = _preset_tree(lines).child("Ableton")
+    holder = top.child("GroupDevicePreset") if top is not None else None
+    if holder is None:
+        raise ValueError("This file is not a rack preset")
+    by_path = dict((tuple(entry["path"]), entry) for entry in _PresetRack(holder, []).devices)
+    edits, report, seen = [], [], set()
+    for item in plugins:
+        if not isinstance(item, dict) or set(item) - {"device", "vital"}:
+            raise ValueError("Unknown plugin field; a plugin is {device, vital}")
+        path = item.get("device")
+        if not isinstance(path, list) or not isinstance(item.get("vital"), dict):
+            raise ValueError("A plugin needs device, its path in the rack, and vital, the changes to make")
+        if tuple(path) in seen:
+            raise ValueError("The plugin at %r is named twice" % (path,))
+        seen.add(tuple(path))
+        entry = by_path.get(tuple(path))
+        state = entry["node"].child("ProcessorState") if entry is not None else None
+        if state is None:
+            raise ValueError("There is no plugin at %r in this rack; read the preset for the paths" % (path,))
+        try:
+            raw = binascii.unhexlify("".join(line.strip() for line in lines[state.start + 1:state.end]).encode("ascii"))
+        except (ValueError, TypeError, UnicodeError):
+            raise ValueError("This plugin's stored state is not laid out as Vital's is; nothing was written")
+        head, preset, tail = vital_state_parts(raw)
+        changed, used = apply_vital_changes(preset, item["vital"])
+        hexed = binascii.hexlify(vital_state_built(head, preset, tail)).decode("ascii").upper()
+        opening = lines[state.start]
+        pad = opening[:len(opening) - len(opening.lstrip())] + "\t"
+        ending = "\r" if opening.endswith("\r") else ""
+        edits.append((state.start + 1, state.end, [pad + hexed[i:i + 80] + ending for i in range(0, len(hexed), 80)]))
+        report.append({"device": list(path), "plugin": "Vital", "changed": changed, "modulations": used})
+    for start, end, new in sorted(edits, reverse=True):
+        lines[start:end] = new
+    return "\n".join(lines), report
 
 
 def map_rack_preset(text, macros=None, variations=None):
@@ -2019,6 +2177,25 @@ class AbletonMCP(ControlSurface):
             changes.append((self._song, key, value))
         return self._transaction(changes, lambda: self._cmd_get_transport({}))
 
+    def _cmd_set_arrangement_loop(self, params):
+        """Move the Arrangement's loop brace, and say where it was so it can be put back."""
+        if not params or set(params) - {"start", "length", "on"}:
+            raise ValueError("Give start, length or on (and nothing else)")
+        song = self._song
+        if "on" in params and type(params["on"]) is not bool:
+            raise ValueError("on must be true or false")
+        start = finite_number(params["start"], "start", 0, 1e9) if "start" in params else None
+        length = finite_number(params["length"], "length", MIN_ARRANGEMENT_CLIP_LENGTH, 1e9) if "length" in params else None
+        if getattr(song, "is_playing", False):
+            raise ValueError("Stop playback first: the loop is not moved while Live is playing")
+        was = {"loop": bool(song.loop), "loop_start": float(song.loop_start), "loop_length": float(song.loop_length)}
+        changes = []
+        if start is not None: changes.append((song, "loop_start", start))
+        if length is not None: changes.append((song, "loop_length", length))
+        if "on" in params: changes.append((song, "loop", params["on"]))
+        return self._transaction(changes, lambda: {"loop": bool(song.loop), "loop_start": float(song.loop_start),
+                                                   "loop_length": float(song.loop_length), "was": was})
+
     def _cmd_jump_to_cue(self, params):
         cues = self._song.cue_points
         index = strict_index(params.get("cue_index"), "cue_index", len(cues))
@@ -3139,10 +3316,23 @@ class AbletonMCP(ControlSurface):
             except (AttributeError, RuntimeError, TypeError, ValueError): return None
         def kind(track):
             return "midi" if getattr(track, "has_midi_input", False) else "audio"
-        return {"tracks": [self._target_record(t, track_index=i, track_type="track", kind=kind(t), color_index=colour(t)) for i, t in enumerate(tracks[:limit])],
+        return {"tracks": [self._target_record(t, track_index=i, track_type="track", color_index=colour(t), **self._group_fields(t, tracks))
+                           for i, t in enumerate(tracks[:limit])],
                 "returns": [self._target_record(t, track_index=i, track_type="return", kind="return", color_index=colour(t)) for i, t in enumerate(returns[:limit])],
                 "scenes": [self._target_record(s, scene_index=i) for i, s in enumerate(scenes[:limit])],
                 "truncated": len(tracks) > limit or len(scenes) > limit or len(returns) > limit}
+
+    def _group_fields(self, track, tracks=None):
+        """kind (group, midi or audio) and, for a track inside a group, the index of its group track."""
+        tracks = list(self._song.tracks) if tracks is None else tracks
+        try:
+            group = track.group_track
+        except (AttributeError, RuntimeError):
+            group = None
+        inside = None if group is None else next((i for i, other in enumerate(tracks) if same_live_object(other, group)), None)
+        if getattr(track, "is_foldable", False):
+            return {"kind": "group", "group_index": inside}
+        return {"kind": "midi" if getattr(track, "has_midi_input", False) else "audio", "group_index": inside}
 
     def _resolve_scene(self, params):
         scenes = self._song.scenes
@@ -3183,8 +3373,10 @@ class AbletonMCP(ControlSurface):
         actions = {"create_track", "create_scene", "duplicate_track", "duplicate_scene", "duplicate_clip", "delete_track", "delete_scene", "delete_clip", "rename_track", "rename_scene", "rename_clip"}
         if action not in actions:
             raise ValueError("Unsupported structural action")
-        if set(params) - {"action", "track_index", "track_type", "target_id", "expected_track_name", "scene_index", "scene_id", "clip_index", "clip_id", "destination_index", "destination_slot_id", "kind", "name", "clip_length"}:
+        if set(params) - {"action", "track_index", "track_type", "target_id", "expected_track_name", "scene_index", "scene_id", "clip_index", "clip_id", "destination_index", "destination_slot_id", "kind", "name", "clip_length", "index"}:
             raise ValueError("Unknown structural field")
+        if "index" in params and action != "create_track":
+            raise ValueError("index goes with create_track")
         self._check_safety("edit_structure", category=self._safety_category("edit_structure", params))
         name = params.get("name")
         if name is not None and (not isinstance(name, str) or len(name) > 256):
@@ -3196,6 +3388,12 @@ class AbletonMCP(ControlSurface):
             if kind not in ("midi", "audio", "return"):
                 raise ValueError("kind must be midi, audio or return")
             listed = "return" if kind == "return" else "track"
+            at = -1
+            if "index" in params:
+                # A track created where a track of a group stands joins that group; Live has no other way in.
+                if kind == "return":
+                    raise ValueError("index is for midi and audio tracks; a return goes to the end")
+                at = strict_index(params["index"], "index", len(self._song.tracks))
             cleanup_owned = lambda owned: self._owned_track_cleanup(owned, listed)
             length = finite_number(params["clip_length"], "clip_length", .001, 65536) if "clip_length" in params else None
             if length is not None and (kind != "midi" or not self._song.scenes):
@@ -3204,7 +3402,7 @@ class AbletonMCP(ControlSurface):
                 track = self._create_owned(lambda: self._song.return_tracks, self._song.create_return_track, cleanup_owned)
             else:
                 track = self._create_owned(lambda: self._song.tracks,
-                    lambda: getattr(self._song, "create_" + kind + "_track")(-1), cleanup_owned)
+                    lambda: getattr(self._song, "create_" + kind + "_track")(at), cleanup_owned)
             try:
                 if name is not None: track.name = name
                 if length is not None:
@@ -3219,6 +3417,8 @@ class AbletonMCP(ControlSurface):
             def report():
                 index = next((i for i, current in enumerate(self._track_list(listed)) if same_live_object(current, track)), None)
                 if index is None: raise CommandFailure("stale_target", "Created track disappeared")
+                if listed == "track":
+                    return self._target_record(track, track_index=index, track_type=listed, group_index=self._group_fields(track)["group_index"])
                 return self._target_record(track, track_index=index, track_type=listed)
             return DeferredOperation(report, lambda failed: cleanup_owned(track) if failed else None)
         if action in ("create_scene", "duplicate_scene", "delete_scene", "rename_scene"):
@@ -3259,9 +3459,34 @@ class AbletonMCP(ControlSurface):
                 return {"deleted": True}
             return DeferredOperation(deleted)
         if action == "duplicate_track":
-            owned = self._create_owned(lambda: self._song.tracks,
-                lambda: self._song.duplicate_track(index), self._owned_track_cleanup)
-            return DeferredOperation(lambda: self._target_record(owned, track_index=next(i for i, t in enumerate(self._song.tracks) if same_live_object(t, owned))), lambda failed: self._owned_track_cleanup(owned) if failed else None)
+            if not getattr(track, "is_foldable", False):
+                owned = self._create_owned(lambda: self._song.tracks,
+                    lambda: self._song.duplicate_track(index), self._owned_track_cleanup)
+                inside = None
+            else:
+                # A group comes with its tracks: the new group is the one new track that is in none of the other new ones.
+                before = list(self._song.tracks)
+                self._song.duplicate_track(index)
+                fresh = [t for t in self._song.tracks if not any(same_live_object(t, old) for old in before)]
+                def top(candidate):
+                    group = getattr(candidate, "group_track", None)
+                    return not any(same_live_object(group, other) for other in fresh) if group is not None else True
+                tops = [t for t in fresh if top(t)]
+                if len(tops) != 1 or not getattr(tops[0], "is_foldable", False):
+                    raise CommandFailure("ownership_unknown", "Cannot identify the duplicated group; inspect the set before retrying")
+                owned, inside = tops[0], len(fresh) - 1
+            try:
+                if name is not None: owned.name = name
+            except Exception as error:
+                self._owned_track_cleanup(owned)
+                raise CommandFailure("compound_create_failed", str(error), {"rollback_requested": True})
+            def duplicated():
+                at = next(i for i, t in enumerate(self._song.tracks) if same_live_object(t, owned))
+                record = self._target_record(owned, track_index=at)
+                if inside is not None:
+                    record.update(kind="group", tracks_inside=inside)
+                return record
+            return DeferredOperation(duplicated, lambda failed: self._owned_track_cleanup(owned) if failed else None)
         slots = track.clip_slots
         slot = slots[strict_index(params.get("clip_index"), "clip_index", len(slots))]
         if not slot.has_clip: raise ValueError("Source clip slot is empty")
@@ -5427,7 +5652,7 @@ class AbletonMCP(ControlSurface):
         action = params.get("action")
         if action not in ("read", "write"):
             raise ValueError("action must be read or write")
-        if set(params) - ({"action", "source"} | ({"name", "macros", "variations", "chains", "replace"} if action == "write" else set())):
+        if set(params) - ({"action", "source"} | ({"name", "macros", "variations", "chains", "replace", "plugins"} if action == "write" else set())):
             raise ValueError("Unknown rack preset field")
         if action == "write":
             name = params.get("name")
@@ -5467,7 +5692,10 @@ class AbletonMCP(ControlSurface):
                             raise ValueError("Chains can be taken from at most 16 other presets at once")
                         pieces[chain["preset"]] = text_of(chain["preset"])[2]
             mapped = arrange_rack_preset(text, chains, pieces)
-        if chains is None or params.get("macros") or params.get("variations"):
+        plugins, patched = params.get("plugins"), []
+        if plugins is not None:
+            mapped, patched = patch_rack_plugins(mapped, plugins)
+        if (chains is None and plugins is None) or params.get("macros") or params.get("variations"):
             mapped = map_rack_preset(mapped, params.get("macros"), params.get("variations"))
         described = describe_rack_preset(mapped)              # it must still read as a preset
         if os.path.exists(target) and not params.get("replace", False):
@@ -5484,7 +5712,7 @@ class AbletonMCP(ControlSurface):
         os.rename(partial, target)
         return {"path": relative, "file_name": name + ".adg", "browser_path": "user_library/" + "/".join(parts[:-1]), "kind": described["kind"],
                 "macros": [macro for macro in described["macros"] if macro["targets"]], "visible_macros": described["visible_macros"],
-                "variations": described["variations"], "chains": described["chains"]}
+                "variations": described["variations"], "chains": described["chains"], "plugins": patched}
 
     # ── Meters ────────────────────────────────────────────────────────────────
 
@@ -5519,8 +5747,10 @@ class AbletonMCP(ControlSurface):
         return state
 
     def _cmd_record_arrangement(self, params):
-        if set(params) - {"action", "track_index", "track_type", "target_id", "expected_track_name", "start", "length"}:
+        if set(params) - {"action", "track_index", "track_type", "target_id", "expected_track_name", "start", "length", "keep"}:
             raise ValueError("Unknown recording field")
+        if not isinstance(params.get("keep", True), bool):
+            raise ValueError("keep must be true or false")
         action, song = params.get("action"), self._song
         if action not in ("start", "stop"):
             raise ValueError("action must be start or stop")
@@ -5579,10 +5809,36 @@ class AbletonMCP(ControlSurface):
         state = getattr(self, "_recording", None)
         if not state:
             raise ValueError("No recording is running; start one first")
+        keep = params.get("keep", True)
         track = state["track"]
         song.stop_playing()
         waited = {"ticks": 0}
+        def path_of(clip):
+            try:
+                return str(clip.file_path)
+            except (AttributeError, RuntimeError):
+                return None
+        def result():
+            take = waited["take"]
+            index = next((i for i, current in enumerate(song.tracks) if same_live_object(current, track)), None)
+            fresh = [clip for clip in self._arrangement_clips(track)
+                     if not any(same_live_object(clip, known) for known in state["known"])]
+            if index is None or not fresh:
+                raise CommandFailure("stale_target", "The recording was made but its clip is no longer on the track")
+            clip = min(fresh, key=lambda found: abs(float(found.start_time) - take["start"]))
+            path = path_of(clip)
+            extra = {"cropped": bool(take["cropped"] and path and path != take["path"]), "kept": keep}
+            if extra["cropped"]:
+                extra["recorded_file_path"] = take["path"]
+            record = self._arrangement_record(track, index, clip, file_path=path, from_beat=state["from"], new_clips=take["count"], **extra)
+            if not keep:
+                # The take is this command's own, made a moment ago; its files stay on disk.
+                track.delete_clip(clip)
+            return record
         def stopped():
+            if "take" in waited:                       # cropped: Live puts a new clip in its place a tick later
+                waited["settle"] += 1
+                return _WAIT_FOR_TICK if waited["settle"] < 3 else result()
             if song.is_playing:
                 return _WAIT_FOR_TICK
             waited["ticks"] += 1
@@ -5601,11 +5857,18 @@ class AbletonMCP(ControlSurface):
                 raise CommandFailure("execution_failed", "Recording stopped but no new clip is on the track: Live did not record "
                                      "(is the track's input set, and was Arrangement record still on?)")
             clip = max(fresh, key=lambda found: float(found.end_time) - float(found.start_time))
-            try:
-                path = str(clip.file_path)
-            except (AttributeError, RuntimeError):
-                path = None
-            return self._arrangement_record(track, index, clip, file_path=path, from_beat=state["from"], new_clips=len(fresh))
+            waited["take"] = {"path": path_of(clip), "start": float(clip.start_time), "count": len(fresh), "cropped": False}
+            waited["settle"] = 0
+            # Live on Windows keeps a new recording's file locked until Live closes (a save does not free it).
+            # Cropping the clip makes Live write its stretch to a file of its own, which is free at once.
+            if callable(getattr(clip, "crop", None)):
+                try:
+                    clip.crop()
+                    waited["take"]["cropped"] = True
+                    return _WAIT_FOR_TICK
+                except Exception:
+                    pass
+            return result()
         return DeferredOperation(stopped, lambda failed: self._end_recording() if failed else None, max_ticks=60)
 
     def _cmd_watch_meters(self, params):

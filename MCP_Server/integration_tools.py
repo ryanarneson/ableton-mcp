@@ -48,9 +48,13 @@ ExpectedClass = Annotated[Optional[str], Field(description="Optional extra check
 
 # Tools that are carried out by this server through many script commands,
 # rather than being one script command of the same name.
-SERVER_SIDE_TOOLS = frozenset(("audit_session", "build_session", "measure_levels", "stage_levels",
+SERVER_SIDE_TOOLS = frozenset(("audit_session", "build_session", "measure_levels", "stage_levels", "stage_loudness",
+                              "save_set", "export_audio", "export_session",
                               "measure_audio_file", "check_audio_file", "compare_audio_files", "check_exports", "capture_audio",
-                              "prepare_audio_file", "check_file_names", "licence_log"))
+                              "prepare_audio_file", "check_file_names", "licence_log", "vital_patch"))
+
+KEYS_NOTE = ("Keys go to the Live machine's desktop: Live is brought to the front and nothing is pressed unless the window in front "
+             "is Live's and the one expected. Windows only so far, and off unless the MCP server runs with ABLETON_MCP_KEYS=on.")
 
 # prepare_audio_file: the function in ears.prepare, what it reads, and the fields that go with it (the first ones are needed).
 PREPARE_ACTIONS = {
@@ -135,7 +139,10 @@ DESCRIPTIONS = {
         "the source), name, zone: its place on the chain selector as n or [low, high], empty: true to drop its "
         "devices}. A chain can be taken any number of times, which is how one saved synth patch becomes several "
         "chains and how a chain holding another plugin is put in; both racks must be of one kind (instrument "
-        "with instrument). chains is applied first, so macro paths count the new chains. The source is never changed and an existing file is replaced "
+        "with instrument). chains is applied first, so macro paths count the new chains. plugins writes a patch into "
+        "a Vital instance held in the rack, so the patch loads with the rack: each is {device: its path, vital: a "
+        "patch as vital_patch describes it (wavetables excepted: choose those in the rack you save)}; only Vital's "
+        "state can be written. The source is never changed and an existing file is replaced "
         "only with replace. The result gives browser_path and file_name: Live's browser shows the new file a "
         "few seconds later; load it with load_instrument_or_effect, then move each macro to its ends with "
         "set_device_parameter_value and read the display to confirm the mapping. A mapped parameter follows "
@@ -192,7 +199,9 @@ DESCRIPTIONS = {
         "arm state and start marker are back as they were. The new clip stays on the track. Returns recorded (the clip and "
         "its file_path) and measured, the figures of measure_audio_file for that file, with passed and checks when expect is given (as "
         "for check_audio_file). The file is read from the machine running the MCP server: when it cannot be read there "
-        "measured is null and not_measured says why. On Windows Live keeps a new recording locked until the set is saved."),
+        "measured is null and not_measured says why. The take is cropped in Live so that its file is one Live has let go of "
+        "(on Windows Live keeps the recording itself locked until Live closes): file_path is the cropped file, in the "
+        "project's Samples/Processed/Crop, and recorded_file_path the recording."),
     "prepare_audio_file": (
         "Make a new audio file from existing ones, without Live. The source is never changed and nothing is written over a "
         "file unless replace is true; the new file keeps the source's sample rate and channels and is 24-bit unless "
@@ -208,6 +217,20 @@ DESCRIPTIONS = {
         "position from 0 to 1; equal_parts pads every part to the longest). A field that does not belong to the action is "
         "refused. Files are on the machine running the MCP server; a source or result is limited to about half an hour "
         "of 48 kHz stereo. Returns the new file's path, format, length and peak."),
+    "vital_patch": (
+        "Read or write a preset file (.vital) of the Vital synthesiser, in the units a person reads. read returns the "
+        "preset at path: each oscillator, filter, envelope and LFO, the voice settings and the modulations. write makes a "
+        "new preset at path from base (a preset saved from Vital, never changed) and patch, an object with any of: "
+        "osc_1..3 {on, level (0 to 1 or '30%') or level_db, transpose, tune_cents, pan, unison_voices, unison_detune, "
+        "stereo_spread, phase_deg, random_phase, wave_frame, wavetable (path of a .vitaltable)}; filter_1..2 {on, model, "
+        "style '12dB'|'24dB', blend lowpass|bandpass|highpass, cutoff_hz or cutoff (knob position), resonance, drive_db, "
+        "mix, keytrack}; env_1..6 {attack_s, decay_s, sustain, release_s, delay_s, hold_s}; lfo_1..8 {rate_hz, shape "
+        "sine|triangle, sync}; voice {polyphony, glide_s, glide_always, legato, volume_db, transpose, tune_cents, "
+        "pitch_bend_range}; modulations [{source, destination, amount, bipolar}] with Vital's own names (lfo_1, env_2, "
+        "macro_control_1; filter_1_cutoff, osc_1_level) and amount as the part of the destination's range, -1 to 1; "
+        "settings {name: number} for anything else, on Vital's own scale. What the patch does not name stays as the base "
+        "has it. Vital's slowest LFO is 0.0078 Hz. Nothing is written over a file unless replace is true. Files are on "
+        "the machine running the MCP server; Live is not involved, and the preset is then chosen in Vital's own browser."),
     "check_file_names": (
         "Hold the audio files of a folder against a naming convention. allow lists the patterns a name may have (* any "
         "run of characters, ? any one character; capitals count; without an extension the pattern is held against the "
@@ -259,6 +282,33 @@ DESCRIPTIONS = {
         "off_by_db and status ok, set, off, silent (nothing sounded), stuck (with the reason) or missing. "
         "A level that does not follow its gain is reported, not chased. audit_session and build_session do not "
         "measure levels."),
+    "save_set": (
+        "Save the open Live set, by sending Live the save key (Live has no call that saves). " + KEYS_NOTE + " Refuses a set that "
+        "has never been saved (the key would open a dialog) and any moment when Live shows a window besides its main one. "
+        "Returns saved and the set's name; unchanged when there was nothing to save."),
+    "export_audio": (
+        "Export a stretch of the Arrangement to a new WAV file, by driving Live's export dialog with keys (Live has no call "
+        "that exports). " + KEYS_NOTE + " Give path as a full path on the Live machine (C:\\...\\name.wav; never an existing "
+        "file), start and length in beats. The stretch is marked with the loop brace, which is put back; the dialog's own "
+        "settings (rendered track, sample rate, bit depth, normalise) are used as they were last left, so set them once by "
+        "hand and check the result with check_audio_file. Refuses while Live plays. The call lasts as long as the export. "
+        "If a window nobody expected shows, nothing more is pressed and it is named."),
+    "export_session": (
+        "Export every file of a session spec that has a stretch (exports[].from and to) and is not in the folder yet, each "
+        "as export_audio does. " + KEYS_NOTE + " Give exactly one of spec_path or spec, and the folder as a full Windows path "
+        "or under /mnt/c. Stops at the first export Live does not carry out. Reports per file: exported, present, "
+        "no stretch (yours to make), stopped (with the reason) or not tried. Check the files with check_exports."),
+    "stage_loudness": (
+        "Compare how loud the master is with the loudness target its session spec gives it (master.loudness: "
+        "{lufs, from, seconds, capture}; docs/session-spec.md). Give exactly one of spec_path or spec. Loudness "
+        "cannot be read from a meter: the stretch is recorded onto the spec's capture track (an audio track with "
+        "input Resampling), the file is measured and the take is taken off the track again (its file stays in the "
+        "project). The set is heard and the call takes as long as the stretch; it refuses while Live is playing. "
+        "With apply=true a master outside the range has its gain device (a Utility named Level unless the spec "
+        "says otherwise) turned by the difference and the stretch is recorded once more to confirm. Reports "
+        "target_lufs [low, high], found_lufs, off_by_lu, true_peak_dbtp and status ok, set, off, silent, "
+        "stuck or peak (in range but over true_peak_max_dbtp). Loudness that does not follow the gain, as "
+        "behind a limiter, is reported, not chased. Live must run on the machine of this server, which reads the file."),
     "build_session": (
         "Make the open Live set match a session spec (docs/session-spec.md), then check it. Give exactly one of "
         "spec_path or spec, as for audit_session; run audit_session first to see what would change. Things are "
@@ -295,7 +345,7 @@ DESCRIPTIONS = {
         "would_overwrite and names what is there. move, a trim of the start and the right half of a split return a "
         "new clip_index and target_id, and indices of later clips on the track can shift, so read the result. "
         "trim and split work on unlooped MIDI clips only; move and delete also work on audio clips."),
-    "edit_structure": "Guarded structural edit, chosen by action. Track actions need track_index and target_id; scene actions need scene_index and scene_id; clip actions need the track fields plus clip_index and clip_id. duplicate_clip also needs destination_index and destination_slot_id for an empty slot. create_track and create_scene append only; create_track with kind return adds a return track (track_type return in the result). Deletion is disabled by default in the safety policy. No arbitrary LOM properties.",
+    "edit_structure": "Guarded structural edit, chosen by action. Track actions need track_index and target_id; scene actions need scene_index and scene_id; clip actions need the track fields plus clip_index and clip_id. duplicate_clip also needs destination_index and destination_slot_id for an empty slot. create_track and create_scene append, unless create_track is given index: the new midi or audio track goes where the track at that index stands, and if that track is inside a group the new one joins the group (Live has no other way into a group; the index just after a group's last track is outside it). get_structure gives each track's kind (midi, audio or group) and group_index. duplicate_track on a group copies it with its tracks (tracks_inside in the result) and takes a name for the copy. create_track with kind return adds a return track (track_type return in the result). Deletion is disabled by default in the safety policy. No arbitrary LOM properties.",
     "get_track_routing": "Read current/available audio or MIDI routing names. Unsupported routes are reported explicitly.",
     "set_track_routing": "Guarded routing edit using exact available names from get_track_routing. monitoring sets the track's monitor switch to in, auto or off. Change a type and its dependent channel in separate calls with a read in between; unsafe compound requests fail before any write.",
     "get_mixer_state": "Read one track/return/master mixer and its target_id. Pan and dB displays are separate; silence is JSON null plus silence=true. A parameter with timeline automation carries automation: playing or overridden; its value is the automated one at the playhead.",
@@ -839,6 +889,67 @@ def register_tools(mcp, get_connection):
         return await run_session(lambda parsed, send_command: session_builder.levels(parsed, send_command, apply=bool(apply)),
                                  spec_path, spec, needs=("batch", "get_structure", "watch_meters"))
 
+    @tool
+    async def stage_loudness(
+        spec_path: SpecPath = None, spec: SpecObject = None,
+        apply: Annotated[Optional[bool], Field(description="true turns the master's gain device to reach the target; omitted or false only measures.")] = None,
+    ) -> str:
+        from . import session_builder
+        return await run_session(lambda parsed, send_command: session_builder.loudness(parsed, send_command, apply=bool(apply)),
+                                 spec_path, spec, needs=("batch", "get_structure", "record_arrangement"))
+
+    # ── keys on the Live machine ─────────────────────────────────────────────
+    async def with_keys(work) -> str:
+        from . import live_keys
+        if os.environ.get("ABLETON_MCP_KEYS", "").strip().lower() not in ("on", "1", "true", "yes"):
+            raise ToolError("Saving and exporting press keys on the Live machine's desktop, which is off by default. To allow it, "
+                            "run the MCP server with ABLETON_MCP_KEYS=on. Nothing was pressed.")
+        try:
+            return json.dumps(await asyncio.to_thread(work, live_keys, live_keys.desktop()), allow_nan=False)
+        except live_keys.Refused as error:
+            raise ToolError(str(error)) from None
+
+    @tool
+    async def save_set() -> str:
+        return await with_keys(lambda live_keys, desktop: live_keys.save(desktop))
+
+    @tool
+    async def export_audio(
+        path: Annotated[str, Field(description="The new file, as a full path on the Live machine ending in .wav, e.g. C:\\Music\\Out\\T1.wav.")],
+        start: Annotated[float, Field(description="Song beat the export starts at.")],
+        length: Annotated[float, Field(description="How many beats to export.")],
+    ) -> str:
+        from .script_handshake import require_capability
+        missing = require_capability("set_arrangement_loop")
+        if missing:
+            raise ToolError(missing)
+        connection = get_connection()
+        return await with_keys(lambda live_keys, desktop: live_keys.export(desktop, connection.send_command, path, start, length))
+
+    @tool
+    async def export_session(
+        spec_path: SpecPath = None, spec: SpecObject = None,
+        folder: Annotated[Optional[str], Field(description="Where the files go: a full Windows path, or one under /mnt/c.")] = None,
+    ) -> str:
+        from . import session_builder
+        from .script_handshake import require_capability
+        if (spec_path is None) == (spec is None) or not folder:
+            raise ToolError("Give exactly one of spec_path or spec, and the folder; nothing was sent.")
+        try:
+            parsed = session_builder.load_spec(spec_path) if spec is None else session_builder.parse_spec(spec)
+        except session_builder.SpecError as error:
+            raise ToolError(str(error) + ". Nothing was sent to Live.") from None
+        missing = require_capability("set_arrangement_loop")
+        if missing:
+            raise ToolError(missing)
+        connection = get_connection()
+        def work(live_keys, desktop):
+            try:
+                return session_builder.export_files(parsed, connection.send_command, folder, desktop)
+            except session_builder.Refused as error:
+                raise live_keys.Refused(str(error))
+        return await with_keys(work)
+
     # ── audio files ──────────────────────────────────────────────────────────
     async def with_ears(work) -> str:
         try:
@@ -903,7 +1014,7 @@ def register_tools(mcp, get_connection):
         except ValueError as error:
             result["not_measured"] = (
                 "The recording was made but its file could not be read from the machine running the MCP server (%s). On Windows "
-                "Live keeps a new recording locked until the set is saved: save the set, then call measure_audio_file with path=%r. "
+                "Live keeps a new recording locked until Live closes when it could not crop the take: measure_audio_file with path=%r will work then. "
                 "If Live runs on another machine, the file is on that machine." % (error, recorded.get("file_path")))
         if want is not None and result["measured"] is not None:
             judged = export_checks.judge(result["measured"], want)
@@ -984,6 +1095,29 @@ def register_tools(mcp, get_connection):
         return json.dumps(report, allow_nan=False)
 
     @tool
+    async def vital_patch(
+        action: Annotated[Literal["read", "write"], Field(description="read a preset, or write a new one.")],
+        path: Annotated[str, Field(description="Absolute path of the .vital file to read, or to write.")],
+        base: Annotated[Optional[str], Field(description="write: absolute path of a preset saved from Vital to start from.")] = None,
+        patch: Annotated[Optional[dict[str, Any]], Field(description="write: what to change, e.g. {\"osc_1\": {\"level\": \"100%\"}, \"voice\": {\"polyphony\": 1}}.")] = None,
+        replace: Annotated[bool, Field(description="write: write over the file if it exists.")] = False,
+    ) -> str:
+        from . import vital_patch as vital
+        path = _absolute(path)
+        try:
+            if action == "read":
+                for name, value in (("base", base), ("patch", patch), ("replace", replace or None)):
+                    if value is not None:
+                        raise ToolError(f"{name} does not go with read.")
+                return json.dumps(vital.read(path), allow_nan=False)
+            for name, value in (("base", base), ("patch", patch)):
+                if value is None:
+                    raise ToolError(f"write needs {name}. Nothing was written.")
+            return json.dumps(vital.write(_absolute(base, "base"), path, patch, replace=replace), allow_nan=False)
+        except ValueError as error:
+            raise ToolError(str(error)) from None
+
+    @tool
     async def check_file_names(
         folder: Annotated[str, Field(description="Absolute path of the folder, on the machine running the MCP server.")],
         allow: Annotated[list[str], Field(description="Patterns a file's name may have, e.g. ['TXR_*', 'IR_T?', 'T?_OUT_4min'].")],
@@ -1054,9 +1188,22 @@ def register_tools(mcp, get_connection):
         chains: Annotated[Optional[list[dict[str, Any]]], Field(
             description="With write: the new rack's chains in order, [{\"chain\": index to take, \"preset\": another saved rack to take it from, "
                         "\"name\": text, \"zone\": n or [low, high], \"empty\": true}]. Macro paths then count these chains.")] = None,
+        plugins: Annotated[Optional[list[dict[str, Any]]], Field(
+            description="With write: patches for Vital instances in the rack, [{\"device\": [chain, device], \"vital\": a patch as vital_patch takes it}].")] = None,
     ) -> str:
+        if plugins is not None:
+            from . import vital_patch as vital
+            compiled = []
+            for item in plugins:
+                if not isinstance(item, dict) or set(item) != {"device", "vital"}:
+                    raise ToolError("Each of plugins is {device: [chain, device], vital: {a patch}}. Nothing was written.")
+                try:
+                    compiled.append({"device": item["device"], "vital": vital.compile_patch(item["vital"])})
+                except ValueError as error:
+                    raise ToolError(str(error) + ". Nothing was written.") from None
+            plugins = compiled
         return await send("rack_preset", action=action, source=source, name=name, macros=macros, replace=replace, variations=variations,
-                          chains=chains)
+                          chains=chains, plugins=plugins)
 
     # ── clip properties ──────────────────────────────────────────────────────
     @tool
@@ -1144,10 +1291,11 @@ def register_tools(mcp, get_connection):
         kind: Annotated[Optional[Literal["midi", "audio", "return"]], Field(description="create_track only (default midi). return creates a return track.")] = None,
         name: Annotated[Optional[str], Field(description="New name, at most 256 characters. Required for rename_*, optional for create_*.")] = None,
         clip_length: Annotated[Optional[float], Field(description="create_track with kind midi: also create a clip of this many beats in the first slot.")] = None,
+        index: Annotated[Optional[int], Field(description="create_track, midi or audio: the index to create at; omitted, the track goes to the end. At the index of a track inside a group, the new track joins that group.")] = None,
         expected_track_name: ExpectedTrackName = None,
     ) -> str:
         return await send(
-            "edit_structure", action=action, track_index=track_index, target_id=target_id,
+            "edit_structure", index=index, action=action, track_index=track_index, target_id=target_id,
             scene_index=scene_index, scene_id=scene_id, clip_index=clip_index, clip_id=clip_id,
             destination_index=destination_index, destination_slot_id=destination_slot_id,
             kind=kind, name=name, clip_length=clip_length, expected_track_name=expected_track_name)

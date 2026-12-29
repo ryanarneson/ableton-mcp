@@ -16,7 +16,7 @@ A session spec is a JSON file that says what a Live set should contain: tracks, 
 - **Order of work:** tempo, tracks and returns, devices, settings, clips, locators, automation. Each step goes to Live in batches, and each batch is one undo step. After each step the set is read again.
 - **If Live refuses something** the build stops there. The report's `failed` says where and why; `applied` lists what was done before it.
 
-New tracks are added after the existing ones, in the order of the spec. Tracks cannot be moved or grouped through Live's API, so order and groups are not part of a spec.
+New tracks are added after the existing ones, in the order of the spec. Tracks cannot be moved through Live's API, so order is not part of a spec. Groups are, by a detour: see Groups.
 
 ## The report
 
@@ -45,6 +45,7 @@ New tracks are added after the existing ones, in the order of the spec. Tracks c
 | `manual` | list of strings: steps this tool cannot do, repeated in every report |
 | `measure` | the stretch that is played to measure levels: `{"from": time, "seconds": n, "tolerance_db": 0.5}`. Required when a track has a `level` |
 | `exports` | the files the session is exported to and what each must be. See Exports |
+| `seed_group` | the name of a group in the set that new groups are copied from. Needed when a group of the spec is not in the set yet. See Groups |
 
 `note` is allowed in any object and is ignored. Any other unknown field is an error.
 
@@ -57,7 +58,8 @@ New tracks are added after the existing ones, in the order of the spec. Tracks c
 | Field | Value |
 |---|---|
 | `name` | required, unique in the spec |
-| `kind` | required: `midi` or `audio`. A bus is an audio track that other tracks send their output to |
+| `kind` | required: `midi`, `audio` or `group`. A bus is an audio track that other tracks send their output to |
+| `group` | the name of the group track (a track of this spec with kind `group`) this track is in. See Groups |
 | `color_index` | 0 to 69, Live's palette |
 | `volume_db` | fader level in dB, or `"-inf"` |
 | `panning` | -1 (left) to 1 (right) |
@@ -73,6 +75,28 @@ New tracks are added after the existing ones, in the order of the spec. Tracks c
 Return tracks take `name`, `color_index`, `volume_db`, `panning`, `mute` and `devices`. `master` takes `volume_db`, `panning` and `devices`.
 
 A track of the wrong kind that already has the name is reported and left as it is: Live cannot change a track's kind.
+
+### Groups
+
+```json
+"seed_group": "Default Group",
+"tracks": [
+  {"name": "Drones", "kind": "group", "volume_db": -3, "devices": [{"device": "Utility", "name": "Level"}]},
+  {"name": "Drone A", "kind": "audio", "group": "Drones"},
+  {"name": "Drone B", "kind": "midi", "group": "Drones"}
+]
+```
+
+Live has no call that makes a group or moves a track. Two things it does do are enough: duplicating a group copies it with its tracks, and a track created at the place of a track inside a group joins that group. So:
+
+- **Keep one seed group in your template**: a group holding one track (select a track, Ctrl+G). `seed_group` is its name. It is never changed.
+- A group of the spec that is not in the set is made as a copy of the seed and given its name. A group that is already there is used as it is.
+- Each track with `group` is created inside its group, in the spec's order.
+- Every copy brings the seed's own track along, and it stays as the last track of the new group. The report lists these ("in the group ... but not in the spec"); delete them by hand, or leave them. Keep the seed's track empty so the copies cost nothing.
+- A track that exists but sits outside its group, or inside one it should not be in, is reported and left: drag it by hand, or rename it and build again.
+- A group track takes `color_index`, `volume_db`, `panning`, `mute`, `output`, `sends`, `devices` and `level`; it has no `input`, `monitoring` or `clips`. A track made inside a group sends its output to the group, as in Live.
+- A group inside a group is not built.
+- Without a seed in the set, the groups and their tracks are reported with the reason and nothing is made in their place.
 
 **Return names.** Live puts a letter before a return's name: a return named `Hall` shows as `A-Hall`. A spec can use either form anywhere.
 
@@ -138,10 +162,11 @@ A chain can be taken any number of times, from the rack itself or from another s
 |---|---|
 | `rack` | the saved rack, as `Presets/.../name.adg` in Live's User Library. It is never changed |
 | `name` | the built preset's file name, and the name the rack has on the track and is found by. Not the saved rack's own name |
-| `macros` | the mappings, as the `rack_preset` tool takes them, each with a `name`. Read the saved rack with `rack_preset` (action `read`) for the paths, parameter names and file units to use |
+| `macros` | the mappings (may be left out when the rack only carries `plugins`), as the `rack_preset` tool takes them, each with a `name`. Read the saved rack with `rack_preset` (action `read`) for the paths, parameter names and file units to use |
 | `chains` | optional: the built rack's chains in order, each taken from a saved chain: `{"chain": index, "preset": another saved rack (left out: this one), "name", "zone": n or [low, high], "empty": true}`. Left out, the rack keeps the chains it was saved with. Macro `path`s count the new chains |
 | `variations` | macro variations in order: `{"name", "macros": {macro name: value}}`. Text is a value as the macro shows it in Live (`"-4.0 dB"`); a number is the macro's own position, 0 to 127. A macro left out is not stored in that variation |
 | `parameters` | macro positions to set after loading, by macro name, as for any device |
+| `plugins` | optional: patches for Vital instances in the rack, `[{"device": [chain, device], "vital": {a patch}}]`. See [vital-patches.md](vital-patches.md). A rack needs `macros`, `plugins` or both |
 
 Notes:
 
@@ -268,9 +293,42 @@ The tool is `stage_levels`, with `apply` for `--set`.
 - Fader automation moves the peak. Measure where the fader is where the target assumes it to be.
 - The meter reads from -70 to +6 dBFS and is Live's peak meter: steady material reads within about 0.1 dB, a very short transient can read low, and it is not a true-peak or loudness figure.
 
+## Master loudness
+
+The master can be given a loudness to reach. Loudness (LUFS) is not something a meter shows: a stretch of the set is recorded inside Live and the file is measured.
+
+```json
+"tracks": [{"name": "Print", "kind": "audio", "input": "Resampling", "monitoring": "off"}],
+"master": {
+  "devices": [{"device": "Utility", "name": "Level"}],
+  "loudness": {"lufs": [-20, -16], "true_peak_max_dbtp": -1, "from": "4:00", "seconds": 60, "capture": "Print"}
+}
+```
+
+```
+ableton-mcp-session loudness spec.json          # record the stretch, compare its loudness with the target
+ableton-mcp-session loudness spec.json --set    # also turn the master's gain device, then record once more to confirm
+```
+
+The tool is `stage_loudness`, with `apply` for `--set`. `audit` and `build` say "not checked: loudness".
+
+| Field | Meaning |
+|---|---|
+| `lufs` | the integrated loudness wanted: one number (met within `tolerance`, 0.5 LU unless given) or a range `[low, high]`. A range is aimed at its middle |
+| `from`, `seconds` | the stretch that is recorded (at most 3600 s). It is heard while it records, and the run takes that long, twice with `--set` |
+| `capture` | an audio track of the spec to record onto. Give it `"input": "Resampling"` and `"monitoring": "off"`; it must have no clip in the stretch |
+| `true_peak_max_dbtp` | optional. A master that is in range but peaks above this is reported as `peak`: at that loudness it needs a limiter, which is yours to set |
+| `device`, `parameter` | the gain to turn: the device named `Level` and its parameter `Output` (a Utility) unless given |
+
+- The take is taken off the capture track again once it is measured, so the same stretch can be recorded as often as needed. Its files stay in the project's `Samples/Recorded` and `Samples/Processed/Crop`; clear them out when you are done.
+- Loudness of a short stretch is the loudness of that stretch. For a figure that means the track, record the whole of it, or measure the export (below).
+- The gain device should come after anything that reacts to level. If the loudness does not follow the gain (a limiter or compressor after it), that is reported with the reason and not tried again.
+- Sound that is not the same on each pass (free-running oscillators, slow LFOs, random modulation) gives a different figure each time: about 1 LU over 6 seconds of a single synth note in the trial. That is reported as such; a longer stretch or a range settles it.
+- Live must run on the machine of the MCP server, which reads the recorded file.
+
 ## Exports
 
-Live has no call that exports. You export; the spec says what each file must be, and the `exports` action measures the files against that. Live is not needed for it.
+Live has no call that exports. The spec says what each file must be, and the `exports` action measures the files against that; Live is not needed for it. The files are made by you, or, on Windows, by the `export` action below, which works Live's export dialog for you.
 
 ```json
 "exports": [
@@ -286,6 +344,34 @@ ableton-mcp-session exports spec.json --folder /path/to/the/exported/files
 ```
 
 Without `--folder` the files are looked for beside the spec. The tool is `check_exports`. A file that is not there yet is reported as not exported yet; `audit` and `build` say "not checked: exports".
+
+### Making the files (Windows)
+
+Give an export the stretch of the Arrangement it is, with `from` and `to` (times, as anywhere in a spec):
+
+```json
+{"name": "Transition stem", "file": "T1_OUT_4min.wav", "from": "20:00", "to": "24:00", "expect": {"length": "4:00"}}
+```
+
+```
+ableton-mcp-session export spec.json --folder /mnt/c/Music/Out     # or C:\Music\Out
+```
+
+The tool is `export_session`; `export_audio` exports one stretch to one file, and `save_set` saves the set. For each export with a stretch whose file is not in the folder yet:
+
+1. the loop brace is put on the stretch (and put back afterwards), the Arrangement is shown;
+2. Live is brought to the front and sent three key chords: Select Loop (Ctrl+Shift+L), Export Audio/Video (Ctrl+Shift+R), Enter;
+3. the file name is put straight into the save dialog (it is not typed) and the dialog's Save button pressed;
+4. the action waits until Live's export window is gone and the file is there.
+
+- **The export dialog's own settings are used as they are**: Rendered Track, sample rate, bit depth, Normalize, dither. Live remembers them from the last export, so set them once by hand. The `exports` action then tells you if a file came out at the wrong rate or depth.
+- A file that is already there is never written over; delete or move it to export again.
+- An export without `from` and `to` is yours to make (a single track's stem, for instance: the rendered track is not chosen for you).
+- Before each chord the driver checks that the window in front is Live's and is the one expected; otherwise nothing is pressed. If Live shows anything unexpected the action stops, names the window and leaves it for you. Leave the mouse and keyboard alone for the few seconds it takes to open the dialogs; while Live renders you can do what you like.
+- It needs Live with no other window of its own open (close plugin windows and Preferences first), and stopped.
+- Windows only so far (also when the server runs in WSL). The MCP tools are off unless the server runs with `ABLETON_MCP_KEYS=on`; the command line needs no switch.
+
+### What a file must be
 
 Each export has a `name`, a `file` (a plain file name) and `expect`, an object of checks:
 
@@ -313,4 +399,4 @@ ableton-mcp-audio compare FILE REFERENCE
 
 `compare` gives the loudness difference, the gain that would match the two, and how they differ in six frequency bands, loudness range and stereo width once loudness is out of the picture. The tools are `measure_audio_file`, `check_audio_file` and `compare_audio_files`. All of them read a file of any length in pieces; loudness is BS.1770-4.
 
-To measure a stretch of the set without exporting it, `capture_audio` records it onto an audio track of the set (input: Resampling for the main output) and measures the recording. On Windows Live keeps a new recording locked until the set is saved, so the measurement there comes after a save.
+To measure a stretch of the set without exporting it, `capture_audio` records it onto an audio track of the set (input: Resampling for the main output) and measures the recording. The take is cropped in Live, which gives it a file that can be read at once (Live on Windows keeps the recording itself locked until it closes).

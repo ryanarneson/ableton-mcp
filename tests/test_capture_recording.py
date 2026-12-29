@@ -115,7 +115,7 @@ def test_the_tool_can_hold_the_recording_against_expectations(tmp_path, tool):
 def test_a_file_live_still_holds_is_reported_with_what_to_do(tmp_path, tool):
     live = tool(Live(file_path=str(tmp_path / "held by live.wav")))
     result = json.loads(call("capture_audio", track_index=3, target_id="abc", start=750.0, seconds=30.0))
-    assert result["measured"] is None and "save the set" in result["not_measured"] and "held by live.wav" in result["not_measured"]
+    assert result["measured"] is None and "until Live closes" in result["not_measured"] and "held by live.wav" in result["not_measured"]
 
 
 def test_a_clock_time_is_turned_into_beats(tmp_path, tool):
