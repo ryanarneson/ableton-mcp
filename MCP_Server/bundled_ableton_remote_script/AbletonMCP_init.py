@@ -49,7 +49,7 @@ EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.16.3"
+SCRIPT_VERSION = "1.17.0"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -164,6 +164,7 @@ INTEGRATION_COMMANDS = {
     "find_plugins": ("_cmd_find_plugins", False),
     "write_automation": ("_cmd_write_automation", True),
     "get_automation": ("_cmd_get_automation", False),
+    "record_arrangement": ("_cmd_record_arrangement", True),
 }
 ARRANGEMENT_CLIP_ACTIONS = ("create", "create_audio", "add_notes", "move", "trim", "split", "delete")
 ARRANGEMENT_EPSILON = 1e-6
@@ -206,7 +207,7 @@ _command_clock = getattr(time, "monotonic", time.time)
 
 def command_timeout(command):
     kind = command.get("type") if isinstance(command, dict) else None
-    return LONG_COMMAND_TIMEOUT if kind in ("create_audio_clip", "batch", "load_browser_item") else COMMAND_TIMEOUT
+    return LONG_COMMAND_TIMEOUT if kind in ("create_audio_clip", "batch", "load_browser_item", "record_arrangement") else COMMAND_TIMEOUT
 
 
 # Focused mutation primitives informed by PR #119; no generic setter command.
@@ -367,7 +368,7 @@ SAFETY_COMMANDS = {
     "playback": set(("start_playback", "stop_playback", "fire_clip", "stop_clip", "fire_scene", "stop_all_clips", "jump_to_cue")),
     "mixer": set(("set_track_mixer", "set_rack_chain")),
     "routing": set(("set_track_routing", "set_track_monitoring", "set_device_routing")),
-    "structure": set(("create_midi_track", "create_audio_track", "create_clip", "create_audio_clip", "duplicate_track", "create_return_track", "create_scene", "duplicate_scene", "move_device", "load_browser_item", "load_instrument_or_effect", "map_rack_magnitude", "duplicate_session_clip_to_arrangement", "capture_midi", "insert_device", "insert_rack_chain", "copy_drum_pad", "rack_preset")),
+    "structure": set(("create_midi_track", "create_audio_track", "create_clip", "create_audio_clip", "duplicate_track", "create_return_track", "create_scene", "duplicate_scene", "move_device", "load_browser_item", "load_instrument_or_effect", "map_rack_magnitude", "duplicate_session_clip_to_arrangement", "capture_midi", "insert_device", "insert_rack_chain", "copy_drum_pad", "rack_preset", "record_arrangement")),
     "undo": set(("undo", "redo")),
 }
 
@@ -5496,6 +5497,116 @@ class AbletonMCP(ControlSurface):
                         getattr(entry["track"], "remove_output_meter_%s_listener" % side)(listener)
                 except Exception:
                     pass                      # the track is gone; so is its listener
+
+    # ── recording the Arrangement ────────────────────────────────────────────
+    # Live has no export call. An audio track records whatever its input is,
+    # and with Resampling as its input that is the main output. Recording runs
+    # between two commands; what it changed on the way is put back by stop.
+
+    def _end_recording(self):
+        """Put back what start changed. Safe to call twice."""
+        state, self._recording = getattr(self, "_recording", None), None
+        if not state:
+            return None
+        song = self._song
+        for change in (lambda: setattr(song, "record_mode", False),
+                       lambda: setattr(state["track"], "arm", state["arm"]),
+                       lambda: setattr(song, "start_time", state["marker"])):
+            try:
+                change()
+            except Exception:
+                pass
+        return state
+
+    def _cmd_record_arrangement(self, params):
+        if set(params) - {"action", "track_index", "track_type", "target_id", "expected_track_name", "start", "length"}:
+            raise ValueError("Unknown recording field")
+        action, song = params.get("action"), self._song
+        if action not in ("start", "stop"):
+            raise ValueError("action must be start or stop")
+        if action == "start":
+            if getattr(self, "_recording", None):
+                raise ValueError("A recording is already running; stop it first")
+            track, kind, index = self._resolve_track(params, True)
+            if kind != "track" or not getattr(track, "has_audio_input", False) or not getattr(track, "can_be_armed", False):
+                raise ValueError("Recording needs a regular audio track that can be armed")
+            if getattr(song, "is_playing", False):
+                raise ValueError("Stop playback first: recording starts and stops Live itself")
+            length = finite_number(params.get("length"), "length", MIN_ARRANGEMENT_CLIP_LENGTH, 1e6)
+            start = finite_number(params.get("start"), "start", 0, 1e9)
+            armed = [str(other.name) for other in song.tracks
+                     if not same_live_object(other, track) and getattr(other, "can_be_armed", False) and other.arm]
+            if armed:
+                raise ValueError("Other tracks are armed and would record too; disarm them first: "
+                                 + ", ".join("'%s'" % name for name in armed[:16]))
+            self._arrangement_require_free(track, start, start + length)
+            if getattr(song, "loop", False):
+                loop_start = float(song.loop_start)
+                if loop_start < start + length and start < loop_start + float(song.loop_length):
+                    raise ValueError("The Arrangement loop is on and covers part of the stretch, so playback would jump back; "
+                                     "switch the loop off or record elsewhere")
+            self._recording = {"track": track, "arm": bool(track.arm), "marker": float(song.start_time), "from": start,
+                               "home": self._playhead_home(), "known": list(self._arrangement_clips(track))}
+            try:
+                track.arm = True
+                song.start_time = start
+                song.record_mode = True
+                if not song.is_playing:
+                    song.start_playing()
+            except Exception:
+                self._end_recording()
+                raise
+            waited = {"ticks": 0}
+            def give_up(failed=True):
+                if failed:
+                    try:
+                        song.stop_playing()
+                    except Exception:
+                        pass
+                    self._end_recording()
+            def started():
+                if song.is_playing and song.record_mode:
+                    return self._target_record(track, recording=True, track_index=index, from_beat=start)
+                if getattr(song, "is_counting_in", False):
+                    return _WAIT_FOR_TICK              # Live's Count-In setting: playback begins when the bar is over
+                waited["ticks"] += 1
+                if waited["ticks"] < 20:
+                    return _WAIT_FOR_TICK
+                seen = "is_playing=%s, record_mode=%s, armed=%s" % (bool(song.is_playing), bool(song.record_mode), bool(track.arm))
+                give_up()
+                raise CommandFailure("execution_failed", "Live did not start recording (%s); everything was put back" % seen)
+            return DeferredOperation(started, give_up, max_ticks=900)
+        state = getattr(self, "_recording", None)
+        if not state:
+            raise ValueError("No recording is running; start one first")
+        track = state["track"]
+        song.stop_playing()
+        waited = {"ticks": 0}
+        def stopped():
+            if song.is_playing:
+                return _WAIT_FOR_TICK
+            waited["ticks"] += 1
+            if waited["ticks"] < 3:                    # the new clip shows a tick or two after the stop
+                return _WAIT_FOR_TICK
+            self._end_recording()
+            moved_to = float(song.current_song_time)
+            song.current_song_time = state["home"]
+            self._playhead_return = (state["home"], moved_to, _command_clock())
+            index = next((i for i, current in enumerate(song.tracks) if same_live_object(current, track)), None)
+            if index is None:
+                raise CommandFailure("stale_target", "The track that was recording is no longer in the set")
+            fresh = [clip for clip in self._arrangement_clips(track)
+                     if not any(same_live_object(clip, known) for known in state["known"])]
+            if not fresh:
+                raise CommandFailure("execution_failed", "Recording stopped but no new clip is on the track: Live did not record "
+                                     "(is the track's input set, and was Arrangement record still on?)")
+            clip = max(fresh, key=lambda found: float(found.end_time) - float(found.start_time))
+            try:
+                path = str(clip.file_path)
+            except (AttributeError, RuntimeError):
+                path = None
+            return self._arrangement_record(track, index, clip, file_path=path, from_beat=state["from"], new_clips=len(fresh))
+        return DeferredOperation(stopped, lambda failed: self._end_recording() if failed else None, max_ticks=60)
 
     def _cmd_watch_meters(self, params):
         """Keep the highest meter reading of each watched track, from start until read or stop."""

@@ -49,7 +49,7 @@ ExpectedClass = Annotated[Optional[str], Field(description="Optional extra check
 # Tools that are carried out by this server through many script commands,
 # rather than being one script command of the same name.
 SERVER_SIDE_TOOLS = frozenset(("audit_session", "build_session", "measure_levels", "stage_levels",
-                              "measure_audio_file", "check_audio_file", "compare_audio_files", "check_exports"))
+                              "measure_audio_file", "check_audio_file", "compare_audio_files", "check_exports", "capture_audio"))
 
 DESCRIPTIONS = {
     "get_transport": "Read transport and runtime-supported song settings. Unsupported properties return null with an explanation. No version assumption.",
@@ -169,11 +169,24 @@ DESCRIPTIONS = {
         "checked: automation is only read while Live is stopped), manual (steps the spec lists for a person) and "
         "not_in_spec (tracks in Live the spec does not name). Reading automation moves the playhead and puts it "
         "back. A spec with a mistake is refused with every mistake listed, before Live is contacted."),
+    "capture_audio": (
+        "Record a stretch of the set to an audio file and measure it. Live has no export call, so this records onto an "
+        "audio track of the set: give that track (track_index and target_id). With its input set to Resampling the "
+        "recording is the main output; with another input it is that track or bus. start is the beat or clock time "
+        "('12:30') to record from, seconds how long (at most 3600). The set is heard while it records and the call "
+        "takes that long, plus Live's count-in if one is set. It refuses while Live plays, while another track is armed, "
+        "when the stretch on that track is not free, and when the Arrangement loop covers it; afterwards the playhead, "
+        "arm state and start marker are back as they were. The new clip stays on the track. Returns recorded (the clip, "
+        "its file_path, and file_start_s/file_end_s: where the stretch lies in the file, after Live's lead-in) and "
+        "measured, the figures of measure_audio_file for that stretch, with passed and checks when expect is given (as "
+        "for check_audio_file). The file is read from the machine running the MCP server: when it cannot be read there "
+        "measured is null and not_measured says why. On Windows Live keeps a new recording open until the set is saved."),
     "measure_audio_file": (
         "Measure a whole audio file of any length (an exported track or stem): integrated, short-term and momentary "
         "loudness (LUFS, BS.1770-4), loudness range, true peak (4x oversampled) and where it is, sample peak, RMS, "
         "format (sample rate, bit depth, channels), length, silence at the head and tail, clipped samples, stereo "
-        "correlation and width, and the share of energy in six bands. The file is read from the machine running "
+        "correlation and width, and the share of energy in six bands. start_s and end_s measure only that stretch. "
+        "The file is read from the machine running "
         "the MCP server, by absolute path (a Windows path is read through /mnt when the server runs in WSL); Live "
         "is not involved and the file is never changed. Needs the analysis extras. For rhythm, key and a detailed "
         "spectrum of up to two minutes use analyze_audio_file."),
@@ -798,9 +811,64 @@ def register_tools(mcp, get_connection):
     AudioPath = Annotated[str, Field(description="Absolute path of the audio file on the machine running the MCP server.")]
 
     @tool
-    async def measure_audio_file(path: AudioPath) -> str:
+    async def measure_audio_file(
+        path: AudioPath,
+        start_s: Annotated[Optional[float], Field(description="Measure from this many seconds into the file. Omit for the start.")] = None,
+        end_s: Annotated[Optional[float], Field(description="Measure up to this many seconds into the file. Omit for the end.")] = None,
+    ) -> str:
         path = _absolute(path)
-        return await with_ears(lambda whole_file: whole_file.measure_file(path))
+        return await with_ears(lambda whole_file: whole_file.measure_file(path, start_s=start_s, end_s=end_s))
+
+    @tool
+    async def capture_audio(
+        track_index: RegularTrackIndex,
+        target_id: TargetId,
+        start: Annotated[BeatsOrClock, Field(description="Where to record from: a beat, or a clock time such as '12:30'.")],
+        seconds: Annotated[float, Field(description="How long to record, in seconds: above 0, at most 3600.")],
+        expect: Annotated[Optional[dict[str, Any]], Field(description="Checks to hold the recording against, as for check_audio_file.")] = None,
+    ) -> str:
+        from . import capture, export_checks
+        from .script_handshake import require_capability
+        want = None
+        if expect is not None:
+            try:
+                want = export_checks.expectations(expect)
+            except ValueError as error:
+                raise ToolError(str(error) + ". Nothing was recorded.") from None
+        connection = get_connection()
+        missing = require_capability("record_arrangement")
+        if missing:
+            raise ToolError(missing)
+        try:
+            [beat] = await in_beats([start])
+            recorded = await asyncio.to_thread(capture.record, connection.send_command,
+                                               {"track_index": track_index, "target_id": target_id}, beat, seconds)
+        except capture.Refused as error:
+            raise ToolError(str(error) + ". Nothing in Live was touched.") from None
+        except ToolError:
+            raise
+        except Exception as error:
+            raise ToolError(str(error)) from error
+        result = {"recorded": recorded, "measured": None}
+        path = server_path(recorded.get("file_path") or "")
+        try:
+            from .ears import whole_file
+            if not os.path.isabs(path):
+                raise ValueError("Live gave no file path for the recording")
+            result["measured"] = await asyncio.to_thread(
+                whole_file.measure_file, path, start_s=recorded.get("file_start_s"), end_s=recorded.get("file_end_s"))
+        except ImportError:
+            result["not_measured"] = "Measuring needs the analysis extras: install ableton-mcp[analysis]."
+        except ValueError as error:
+            place = "" if recorded.get("file_start_s") is None else ", start_s=%g, end_s=%g" % (recorded["file_start_s"], recorded["file_end_s"])
+            result["not_measured"] = (
+                "The recording was made but its file could not be read from the machine running the MCP server (%s). On Windows "
+                "Live keeps a new recording open until the set is saved: save the set, then call measure_audio_file with path=%r%s. "
+                "If Live runs on another machine, the file is on that machine." % (error, recorded.get("file_path"), place))
+        if want is not None and result["measured"] is not None:
+            judged = export_checks.judge(result["measured"], want)
+            result.update(passed=judged["passed"], checks=judged["checks"])
+        return json.dumps(result, allow_nan=False)
 
     @tool
     async def check_audio_file(

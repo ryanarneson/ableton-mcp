@@ -128,3 +128,22 @@ def test_a_long_file_is_measured_without_a_length_limit(tmp_path):
 def test_a_file_that_cannot_be_measured_says_why(tmp_path, make, said):
     with pytest.raises(ValueError, match=said):
         whole_file.measure_file(make(tmp_path))
+
+
+def test_a_stretch_of_a_file_can_be_measured_alone(tmp_path):
+    data = np.concatenate([sine(-6.0, 2.0), sine(-30.0, 6.0), sine(-6.0, 2.0)])
+    path = write(tmp_path, stereo(data))
+    report = whole_file.measure_file(path, start_s=2.0, end_s=8.0, block_frames=30000)
+    assert report["duration_s"] == pytest.approx(6.0, abs=0.001) and report["measured_from_s"] == 2.0 and report["measured_to_s"] == 8.0
+    assert report["loudness"]["integrated_lufs"] == pytest.approx(-30.0, abs=0.1)
+    assert report["loudness"]["sample_peak_dbfs"] == pytest.approx(-30.0, abs=0.05)
+    assert report["loudness"]["true_peak_dbtp"] == pytest.approx(-30.0, abs=0.1)
+    whole = whole_file.measure_file(path)
+    assert whole["duration_s"] == pytest.approx(10.0, abs=0.001) and "measured_from_s" not in whole
+
+
+@pytest.mark.parametrize("start,end,said", [(-1, None, "start_s"), (5, 4, "end_s must be greater"), (60, None, "outside the file")])
+def test_a_stretch_that_is_not_in_the_file_is_refused(tmp_path, start, end, said):
+    path = write(tmp_path, stereo(sine(-20.0, 10.0)))
+    with pytest.raises(ValueError, match=said):
+        whole_file.measure_file(path, start_s=start, end_s=end)

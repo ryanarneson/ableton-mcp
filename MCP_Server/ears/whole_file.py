@@ -73,13 +73,26 @@ class _Windows:
         return float(self.lufs[index]), index
 
 
-def measure_file(path, block_frames: int = BLOCK_FRAMES, silence_dbfs: float = SILENCE_DBFS) -> Dict:
-    """Loudness, true peak, format, silence, stereo image and tonal balance of a whole file."""
+def measure_file(path, block_frames: int = BLOCK_FRAMES, silence_dbfs: float = SILENCE_DBFS,
+                 start_s: Optional[float] = None, end_s: Optional[float] = None) -> Dict:
+    """Loudness, true peak, format, silence, stereo image and tonal balance of
+    a whole file, or of the stretch from start_s to end_s (seconds)."""
+    for name, value in (("start_s", start_s), ("end_s", end_s)):
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or value != value or value < 0):
+            raise ValueError("%s must be seconds, 0 or more" % name)
+    if start_s is not None and end_s is not None and end_s <= start_s:
+        raise ValueError("end_s must be greater than start_s")
     p, handle = _open(path)
     with handle:
         rate, channels, frames = int(handle.samplerate), int(handle.channels), int(handle.frames)
         if frames == 0:
             raise ValueError("No audio samples in %s" % p)
+        first = 0 if start_s is None else int(round(start_s * rate))
+        last = frames if end_s is None else min(frames, int(round(end_s * rate)))
+        if first >= last:
+            raise ValueError("The stretch asked for is outside the file, which is %.2f s long" % (frames / float(rate)))
+        handle.seek(first)
+        frames = last - first
         hop = int(round(0.1 * rate))
         sos = loudness.k_weighting_sos(rate)
         k_state = np.zeros((sos.shape[0], 2, channels))
@@ -98,7 +111,7 @@ def measure_file(path, block_frames: int = BLOCK_FRAMES, silence_dbfs: float = S
         spectrum, mid_left = np.zeros(n_fft // 2 + 1), np.zeros(0)
         position = 0
         while position < frames:
-            x = handle.read(block_frames, dtype="float64", always_2d=True)
+            x = handle.read(min(block_frames, frames - position), dtype="float64", always_2d=True)
             if x.shape[0] == 0:
                 break
             if not np.all(np.isfinite(x)):
@@ -184,6 +197,8 @@ def measure_file(path, block_frames: int = BLOCK_FRAMES, silence_dbfs: float = S
                     "threshold_dbfs": float(silence_dbfs), "all": first_sound is None},
         "clipped_samples": clipped,
     }
+    if start_s is not None or end_s is not None:
+        report["measured_from_s"], report["measured_to_s"] = num(first / float(rate), 3), num(last / float(rate), 3)
     if channels == 2:
         report["stereo"] = _stereo(sums, low_sums, frames)
     report["bands_db"] = _bands(spectrum, rate, n_fft)
