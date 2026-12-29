@@ -24,9 +24,9 @@ def test_files_named_as_agreed_pass(tmp_path):
 
 
 def test_a_file_named_otherwise_is_listed(tmp_path):
-    folder = folder_with(tmp_path, "TXR_Cold.wav", "cold final v2.wav", "txr_cold.wav")
+    folder = folder_with(tmp_path, "TXR_Cold.wav", "cold final v2.wav", "txr_warm.wav")
     report = source_files.check_names(folder, allow=["TXR_*"])
-    assert not report["passed"] and report["unexpected"] == ["cold final v2.wav", "txr_cold.wav"]      # capitals count
+    assert not report["passed"] and report["unexpected"] == ["cold final v2.wav", "txr_warm.wav"]      # capitals count
 
 
 def test_a_file_that_should_be_there_and_is_not_is_listed(tmp_path):
