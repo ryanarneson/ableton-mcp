@@ -1316,6 +1316,10 @@ def register_tools(mcp, get_connection):
                         "\"name\": text, \"zone\": n or [low, high], \"empty\": true}]. Macro paths then count these chains.")] = None,
         plugins: Annotated[Optional[list[dict[str, Any]]], Field(
             description="With write: patches for Vital instances in the rack, [{\"device\": [chain, device], \"vital\": a patch as vital_patch takes it}].")] = None,
+        modulators: Annotated[Optional[list[dict[str, Any]]], Field(
+            description="With write: what each of Live's LFO devices in the rack moves, [{\"path\": [chain, device] of the LFO, \"target\": "
+                        "{\"path\": [chain, device], \"parameter\": name as read lists it}, \"mode\": \"modulate\" or \"remote\", "
+                        "\"min\": 0-100, \"max\": 0-100}]. The source must be saved with the LFO mapped to something in the rack.")] = None,
     ) -> str:
         if plugins is not None:
             from . import vital_patch as vital
@@ -1329,7 +1333,7 @@ def register_tools(mcp, get_connection):
                     raise ToolError(str(error) + ". Nothing was written.") from None
             plugins = compiled
         return await send("rack_preset", action=action, source=source, name=name, macros=macros, replace=replace, variations=variations,
-                          chains=chains, plugins=plugins)
+                          chains=chains, plugins=plugins, modulators=modulators)
 
     # ── clip properties ──────────────────────────────────────────────────────
     @tool

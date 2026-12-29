@@ -403,6 +403,8 @@ class FakeSet:
                 "variations": copy.deepcopy(params.get("variations") or source["variations"])}
         if params.get("stamp"):
             made["stamp"] = params["stamp"]
+        if params.get("modulators"):
+            made["modulators"] = copy.deepcopy(params["modulators"])
         if path not in self.rack_files:
             self._unlisted = self.browser_lag
         self.rack_files[path] = made

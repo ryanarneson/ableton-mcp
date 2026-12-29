@@ -205,10 +205,38 @@ def _saved_rack(path):
 
 def _check_rack(check, device, where):
     """A rack built from one the user saved: {rack, name, macros, variations, parameters}."""
-    if not check.keys(device, where, ("rack", "name", "macros", "variations", "parameters", "chains", "plugins"), ("rack", "name")):
+    if not check.keys(device, where, ("rack", "name", "macros", "variations", "parameters", "chains", "plugins", "modulators"), ("rack", "name")):
         return
-    if "macros" not in device and "plugins" not in device:
-        check.bad(where, "needs macros, plugins or both: a rack is built to map its macros or to carry a plugin's patch")
+    if "macros" not in device and "plugins" not in device and "modulators" not in device:
+        check.bad(where, "needs macros, plugins or modulators: a rack is built to map its macros, to carry a plugin's patch "
+                         "or to point an LFO inside it")
+    if "modulators" in device and isinstance(device["modulators"], list) and not device["modulators"]:
+        check.bad(where + ".modulators", "must list at least one modulator")
+    is_path = lambda path: isinstance(path, list) and path and all(isinstance(n, int) and not isinstance(n, bool) and n >= 0 for n in path)
+    moved = []
+    for number, item in check.items(device.get("modulators", []), where + ".modulators"):
+        place = "%s.modulators[%d]" % (where, number)
+        if not check.keys(item, place, ("path", "target", "mode", "min", "max"), ("path", "target")):
+            continue
+        if not is_path(item["path"]):
+            check.bad(place + ".path", "must be the LFO's place in the rack as [chain, device]")
+        elif item["path"] in moved:
+            check.bad(place + ".path", "names an LFO twice; one LFO moves one parameter here")
+        moved.append(item["path"])
+        target = item["target"]
+        if not isinstance(target, dict) or set(target) != {"path", "parameter"} or not is_path(target["path"]) \
+                or not isinstance(target["parameter"], str):
+            check.bad(place + ".target", "must be {path, parameter}: the device's place as [chain, device] and the parameter's name "
+                                         "as rack_preset read lists it")
+        if item.get("mode", "modulate") not in ("modulate", "remote"):
+            check.bad(place + ".mode", "must be modulate or remote")
+        if ("min" in item) != ("max" in item):
+            check.bad(place, "needs both min and max, or neither")
+        elif "min" in item:
+            if not all(isinstance(item[key], (int, float)) and not isinstance(item[key], bool) and 0 <= item[key] <= 100 for key in ("min", "max")):
+                check.bad(place, "min and max must be numbers from 0 to 100 (percent of the parameter's range)")
+            elif not item["min"] < item["max"]:
+                check.bad(place + ".min", "must be below max")
     paths = []
     for number, item in check.items(device.get("plugins", []), where + ".plugins"):
         place = "%s.plugins[%d]" % (where, number)
@@ -1548,7 +1576,7 @@ def _rack_stamp(rack):
     """A mark of the definition a rack's preset is written from, kept in the preset's info text: a later run
     knows by it whether the spec's rack has changed since, which Live itself cannot be asked."""
     import hashlib
-    parts = dict((key, rack[key]) for key in ("rack", "macros", "variations", "chains", "plugins") if rack.get(key))
+    parts = dict((key, rack[key]) for key in ("rack", "macros", "variations", "chains", "plugins", "modulators") if rack.get(key))
     return "ableton-mcp " + hashlib.sha1(json.dumps(parts, sort_keys=True).encode("utf-8")).hexdigest()[:16]
 
 
@@ -1625,6 +1653,8 @@ def _load_rack(live, fix, sleep, notes):
             fields["plugins"] = [{"device": item["device"], "vital": vital_patch.compile_patch(item["vital"])} for item in rack["plugins"]]
         if rack.get("chains"):
             fields["chains"] = rack["chains"]
+        if rack.get("modulators"):
+            fields["modulators"] = rack["modulators"]
         if found:
             fields["variations"] = [{"name": variation["name"], "values": [{"macro": index_of[key], "value": value}
                                                                              for key, value in values.items()]}

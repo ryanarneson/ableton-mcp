@@ -741,6 +741,165 @@ def stamp_rack_preset(text, stamp):
     return text[:name.end()] + name.group(1) + '<Annotation Value="%s" />' % stamp + name.group(2) + text[name.end():]
 
 
+# ── Live's LFO inside a rack preset ───────────────────────────────────────────
+# As Live 12.4.1 saves it: the parameter the LFO moves carries a number (its LomId, 0 on every other parameter)
+# and the LFO's references name that number. Which reference is filled says whether the LFO takes the
+# parameter over (Remote) or adds to it (Mod); the range is kept in two pairs of stored parameters.
+
+_LFO_TARGET_REFS = ("obj-7.1::obj-16::obj-5", "obj-7.1::obj-16::obj-130")
+_LFO_MODE_REFS = {"modulate": "obj-7.1::obj-10", "remote": "obj-7.1::obj-5"}
+_LFO_RANGE = {"min": ("TargetMin[11]", "TargetMin[7]"), "max": ("TargetMax[11]", "TargetMax[7]")}
+_LFO_MODE = "mode[11]"
+_VALUE = re.compile(r'Value="([^"]*)"')
+
+
+def _preset_descendants(node, tag):
+    for child in node.children:
+        if child.tag == tag:
+            yield child
+        for found in _preset_descendants(child, tag):
+            yield found
+
+
+class _PresetLfo(object):
+    """The lines of one LFO device that say what it moves."""
+
+    def __init__(self, lines, entry):
+        self.lines, self.path, node = lines, list(entry["path"]), entry["node"]
+        slot = node.child("PatchSlot")
+        files = [found.attributes.get("Value", "") for found in _preset_descendants(slot, "RelativePath")] if slot is not None else []
+        self.is_lfo = node.tag.startswith("MxDevice") and any(name.endswith("/LFO.amxd") for name in files)
+        self.refs, self.stored = {}, {}
+        if not self.is_lfo:
+            return
+        for ref in _preset_descendants(node, "MxDIdRef"):
+            if ref.child("LomId") is not None:
+                self.refs[ref.value("Name", "")] = ref.child("LomId").start
+        holder = node.child("ParameterList")
+        for child in (_preset_descendants(holder, "Remoteable") if holder is not None else []):
+            self.stored[child.parent.value("Name", "")] = child.start
+        wanted = list(_LFO_TARGET_REFS) + list(_LFO_MODE_REFS.values())
+        needed = [_LFO_MODE] + [name for names in _LFO_RANGE.values() for name in names]
+        if any(name not in self.refs for name in wanted) or any(name not in self.stored for name in needed):
+            raise ValueError("The LFO at %r is not saved as this Live's LFO is: save the rack once with the LFO mapped to "
+                             "any parameter inside the rack, then use that file as the source" % (self.path,))
+
+    def get(self, line):
+        return _VALUE.search(self.lines[line]).group(1)
+
+    def put(self, line, value):
+        self.lines[line] = _VALUE.sub('Value="%s"' % value, self.lines[line], count=1)
+
+    def number(self):
+        return int(_preset_number(self.get(self.refs[_LFO_TARGET_REFS[0]])) or 0)
+
+    def mode(self):
+        return "remote" if int(_preset_number(self.get(self.stored[_LFO_MODE])) or 0) == 0 else "modulate"
+
+
+def _preset_lfos(text):
+    lines = text.split("\n")
+    top = _preset_tree(lines).child("Ableton")
+    holder = top.child("GroupDevicePreset") if top is not None else None
+    if holder is None:
+        raise ValueError("This file is not a rack preset")
+    rack = _PresetRack(holder, [])
+    return lines, rack, [_PresetLfo(lines, entry) for entry in rack.devices]
+
+
+def describe_rack_modulators(text):
+    """What each of Live's LFOs in a rack preset moves: [{path, device, mode, min, max, target: {path, parameter} or None}]."""
+    lines, rack, held = _preset_lfos(text)
+    found = []
+    for lfo in held:
+        if not lfo.is_lfo:
+            continue
+        number, target = lfo.number(), None
+        for entry in rack.devices if number else []:
+            for label, node in _preset_parameters(entry["node"]):
+                mark = node.child("LomId")
+                if mark is not None and _preset_number(lfo.get(mark.start)) == number:
+                    target = {"path": list(entry["path"]), "parameter": label}
+        found.append({"path": lfo.path, "device": "LFO", "mode": lfo.mode(), "target": target,
+                      "min": float(lfo.get(lfo.stored[_LFO_RANGE["min"][0]])), "max": float(lfo.get(lfo.stored[_LFO_RANGE["max"][0]]))})
+    return found
+
+
+def modulate_rack_preset(text, modulators):
+    """The preset with each given LFO pointed at a parameter of the same preset. A modulator is {path: the LFO's
+    place, target: {path, parameter}, mode?: "modulate" or "remote", min?, max?: 0 to 100 percent of the
+    parameter's range}; what is left out stays as the file has it."""
+    if not isinstance(modulators, list) or not modulators or len(modulators) > 32:
+        raise ValueError("modulators must be a list of 1 to 32 modulators")
+    lines, rack, held = _preset_lfos(text)
+    by_path = dict((tuple(lfo.path), lfo) for lfo in held)
+    entries = dict((tuple(entry["path"]), entry) for entry in rack.devices)
+    references = set(line for lfo in held for line in lfo.refs.values())
+    marks = [n for n, line in enumerate(lines) if line.strip().startswith("<LomId ") and n not in references]
+    taken, done = set(), set()
+    for item in modulators:
+        if not isinstance(item, dict) or set(item) - {"path", "target", "mode", "min", "max"}:
+            raise ValueError("Unknown modulator field; a modulator is {path, target, mode, min, max}")
+        lfo = by_path.get(tuple(item["path"]) if isinstance(item.get("path"), list) else None)
+        if lfo is None:
+            raise ValueError("There is no device at %r in this preset" % (item.get("path"),))
+        if not lfo.is_lfo:
+            raise ValueError("The device at %r is not Live's LFO" % (lfo.path,))
+        if tuple(lfo.path) in done:
+            raise ValueError("The LFO at %r is given twice; it moves one parameter here" % (lfo.path,))
+        done.add(tuple(lfo.path))
+        target = item.get("target")
+        if not isinstance(target, dict) or set(target) != {"path", "parameter"} or not isinstance(target["path"], list):
+            raise ValueError("A modulator's target is {path, parameter}")
+        entry = entries.get(tuple(target["path"]))
+        if entry is None:
+            raise ValueError("There is no device at %r in this preset" % (target["path"],))
+        if entry["path"] == lfo.path:
+            raise ValueError("The LFO at %r cannot be pointed at itself here" % (lfo.path,))
+        parameters = _preset_parameters(entry["node"])
+        nodes = [node for label, node in parameters if label == target["parameter"]]
+        if len(nodes) != 1 or nodes[0].child("LomId") is None:
+            raise ValueError("The device at %r has no parameter %r an LFO can move; it has: %s" % (
+                entry["path"], target["parameter"], ", ".join(label for label, node in parameters if node.child("LomId") is not None)))
+        mark = nodes[0].child("LomId").start
+        if mark in taken:
+            raise ValueError("Parameter %r of the device at %r is given to an LFO twice" % (target["parameter"], entry["path"]))
+        mode = item.get("mode", lfo.mode())
+        if mode not in _LFO_MODE_REFS:
+            raise ValueError("mode must be modulate or remote")
+        if ("min" in item) != ("max" in item):
+            raise ValueError("Give both min and max, or neither")
+        if "min" in item:
+            for key in ("min", "max"):
+                value = item[key]
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 100:
+                    raise ValueError("%s must be a number from 0 to 100 (percent of the parameter's range)" % key)
+            if not item["min"] < item["max"]:
+                raise ValueError("min must be below max")
+        number = lfo.number()
+        if number:
+            for line in marks:                      # what it moved before gives the number up
+                if int(_preset_number(lfo.get(line)) or 0) == number and line not in taken:
+                    lfo.put(line, 0)
+        else:
+            number = max([10] + [int(_preset_number(lfo.get(line)) or 0) + 1 for line in marks + sorted(references)])
+        held_by = int(_preset_number(lfo.get(mark)) or 0)
+        if held_by and held_by != number:
+            raise ValueError("Parameter %r of the device at %r is already moved by another device in this preset"
+                             % (target["parameter"], entry["path"]))
+        lfo.put(mark, number)
+        taken.add(mark)
+        for name in _LFO_TARGET_REFS:
+            lfo.put(lfo.refs[name], number)
+        for key, name in _LFO_MODE_REFS.items():
+            lfo.put(lfo.refs[name], number if key == mode else 0)
+        lfo.put(lfo.stored[_LFO_MODE], 0 if mode == "remote" else 1)
+        for key in ("min", "max") if "min" in item else ():
+            for name in _LFO_RANGE[key]:
+                lfo.put(lfo.stored[name], "%g" % item[key])
+    return "\n".join(lines)
+
+
 # ── Files in a Max for Live device's preset ─────────────────────────────────
 
 DEVICE_PRESET_KINDS = {"MxDeviceAudioEffect": "audio_effect", "MxDeviceInstrument": "instrument", "MxDeviceMidiEffect": "midi_effect"}
@@ -5891,7 +6050,7 @@ class AbletonMCP(ControlSurface):
         action = params.get("action")
         if action not in ("read", "write"):
             raise ValueError("action must be read or write")
-        if set(params) - ({"action", "source"} | ({"name", "macros", "variations", "chains", "replace", "plugins", "stamp"} if action == "write" else set())):
+        if set(params) - ({"action", "source"} | ({"name", "macros", "variations", "chains", "replace", "plugins", "stamp", "modulators"} if action == "write" else set())):
             raise ValueError("Unknown rack preset field")
         if action == "write":
             name = params.get("name")
@@ -5914,7 +6073,7 @@ class AbletonMCP(ControlSurface):
                 raise ValueError("%s cannot be read as a preset: %s" % (relative, error))
         source, parts, text = text_of(params.get("source"))
         if action == "read":
-            return dict(describe_rack_preset(text), stamp=rack_preset_stamp(text))
+            return dict(describe_rack_preset(text), stamp=rack_preset_stamp(text), modulators=describe_rack_modulators(text))
         relative = "/".join(parts[:-1] + [name + ".adg"])
         target, _ = self._preset_file(relative, False)
         if os.path.normcase(target) == os.path.normcase(source):
@@ -5934,8 +6093,11 @@ class AbletonMCP(ControlSurface):
         plugins, patched = params.get("plugins"), []
         if plugins is not None:
             mapped, patched = patch_rack_plugins(mapped, plugins)
-        if (chains is None and plugins is None) or params.get("macros") or params.get("variations"):
+        modulators = params.get("modulators")
+        if (chains is None and plugins is None and modulators is None) or params.get("macros") or params.get("variations"):
             mapped = map_rack_preset(mapped, params.get("macros"), params.get("variations"))
+        if modulators is not None:
+            mapped = modulate_rack_preset(mapped, modulators)      # after the chains are arranged: its paths count the new ones
         if "stamp" in params:
             mapped = stamp_rack_preset(mapped, params["stamp"])
         described = describe_rack_preset(mapped)              # it must still read as a preset
@@ -5953,7 +6115,8 @@ class AbletonMCP(ControlSurface):
         os.rename(partial, target)
         return {"path": relative, "file_name": name + ".adg", "browser_path": "user_library/" + "/".join(parts[:-1]), "kind": described["kind"],
                 "macros": [macro for macro in described["macros"] if macro["targets"]], "visible_macros": described["visible_macros"],
-                "variations": described["variations"], "chains": described["chains"], "plugins": patched}
+                "variations": described["variations"], "chains": described["chains"], "plugins": patched,
+                "modulators": describe_rack_modulators(mapped)}
 
     # ── Meters ────────────────────────────────────────────────────────────────
 
