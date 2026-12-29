@@ -1,6 +1,6 @@
 # Session specs
 
-A session spec is a JSON file that says what a Live set should contain: tracks, return tracks, devices and their settings, sends, colours, locators and automation. Two tools and one command work from it.
+A session spec is a JSON file that says what a Live set should contain: tracks, return tracks, devices and their settings, sends, colours, MIDI clips, locators and automation, and what its exported files must be. Tools and one command work from it.
 
 - `audit_session` compares the open set with the spec and changes nothing.
 - `build_session` writes what differs, then checks the result.
@@ -13,7 +13,7 @@ A session spec is a JSON file that says what a Live set should contain: tracks, 
 - **Things are found by name.** A track, return or device that already has the name in the spec is kept, and only settings that differ are written. Building twice writes nothing the second time. A build that stopped part way is continued by running it again.
 - **Nothing is deleted.** Tracks the spec does not name are left alone and listed in the report as `not_in_spec`. Extra devices on a track are ignored.
 - **It refuses before writing** when Live is playing, when a name the spec uses belongs to two tracks in Live, when a send or automation names something that is in neither the spec nor Live, or when a plugin that has to be loaded is not installed. A spec with mistakes is refused with every mistake listed.
-- **Order of work:** tempo, tracks and returns, devices, settings, locators, automation. Each step goes to Live in batches, and each batch is one undo step. After each step the set is read again.
+- **Order of work:** tempo, tracks and returns, devices, settings, clips, locators, automation. Each step goes to Live in batches, and each batch is one undo step. After each step the set is read again.
 - **If Live refuses something** the build stops there. The report's `failed` says where and why; `applied` lists what was done before it.
 
 New tracks are added after the existing ones, in the order of the spec. Tracks cannot be moved or grouped through Live's API, so order and groups are not part of a spec.
@@ -44,6 +44,7 @@ New tracks are added after the existing ones, in the order of the spec. Tracks c
 | `state_table` | a table of states turned into automation |
 | `manual` | list of strings: steps this tool cannot do, repeated in every report |
 | `measure` | the stretch that is played to measure levels: `{"from": time, "seconds": n, "tolerance_db": 0.5}`. Required when a track has a `level` |
+| `exports` | the files the session is exported to and what each must be. See Exports |
 
 `note` is allowed in any object and is ignored. Any other unknown field is an error.
 
@@ -67,6 +68,7 @@ New tracks are added after the existing ones, in the order of the spec. Tracks c
 | `sends` | `{"return name": level}` |
 | `devices` | list of devices, in chain order |
 | `level` | the peak the track should reach at its output: `{"peak_db": -12}`. See Levels. Also for returns |
+| `clips` | MIDI clips in the Arrangement, with their notes. MIDI tracks only. See Clips |
 
 Return tracks take `name`, `color_index`, `volume_db`, `panning`, `mute` and `devices`. `master` takes `volume_db`, `panning` and `devices`.
 
@@ -149,6 +151,28 @@ Notes:
 - The mappings and variation values of a rack already on the track are not compared with the spec.
 - A rack holding large plugins can take most of a minute to load.
 
+## Clips
+
+A MIDI track can list the clips it holds in the Arrangement:
+
+```json
+{"name": "Sub", "kind": "midi",
+ "clips": [{"name": "Sub F#1", "start": "0:00", "end": "24:00", "notes": [{"pitch": "F#1"}]}]}
+```
+
+| Field | Value |
+|---|---|
+| `name` | required. A clip is found by its name and its start |
+| `start`, `end` | required: where the clip lies in the song, as times |
+| `notes` | required, at least one: `{"pitch", "start", "length", "velocity"}` |
+
+A note's `pitch` is a MIDI note number (0 to 127) or a note name. **Note names count middle C as C4** (MIDI 60), so `F#1` is MIDI 30, 46.25 Hz. Live's own piano roll calls middle C "C3" and shows the same key as `F#0`. `start` is a time counted from the start of the clip (left out: the clip's start); `length` is how long the note lasts (left out: to the end of the clip); `velocity` is 1 to 127 (left out: 100). So `{"pitch": "F#1"}` is one note held for the whole clip.
+
+- A clip that is missing is created with its notes.
+- A clip that is there but ends elsewhere, or holds other notes, is reported and left alone: notes are not removed from here. Change it in Live, or delete the clip and build again.
+- Nothing is written over a clip. If another clip lies where the spec puts one, that is reported with the clip's name.
+- Clips of one track may not overlap. Audio clips are not part of a spec.
+
 ## Automation
 
 ```json
@@ -157,6 +181,29 @@ Notes:
 ```
 
 `parameter` is `"volume"`, `"panning"`, `{"send": "return name"}` or `{"device": "device name", "parameter": "parameter name"}`. A point's `curve` shapes the stretch to the next point: `linear` (default), `hold`, `sqrt`, `squared` or `log`.
+
+### Slow LFOs
+
+A lane can give an `lfo` instead of `points`. The wave is worked out here and written as automation, for movement too slow for an instrument's own LFO (a drift of a few cents over four minutes, a swell every two):
+
+```json
+{"track": "Sub", "parameter": {"device": "SUB_Core", "parameter": "Pitch drift"},
+ "lfo": {"from": "0:00", "to": "24:00", "rate_hz": 0.004, "low": 31.75, "high": 95.25}}
+```
+
+| Field | Value |
+|---|---|
+| `from`, `to` | required: the stretch of the song |
+| `rate_hz` | required: cycles per second, 0.0001 to 20. 0.004 Hz is one cycle in 4 min 10 s |
+| `low`, `high` | required: the two ends of the swing, as numbers in the parameter's own units (a macro: 0 to 127) |
+| `shape` | `sine` (default) or `triangle` |
+| `phase` | where in its cycle the wave starts, 0 to 1. 0 (default) starts at the middle going up; 0.25 starts at `high`, 0.75 at `low` |
+| `to_rate_hz` | the rate at `to`, when it should change steadily along the way |
+| `depth_lfo` | `{"rate_hz", "amount"}`: a second, slower wave that takes the swing down by up to `amount` (0 to 1) of itself and back |
+
+- The wave is written as 16 points a cycle joined by straight lines, which follows a sine to within 2 % of the swing. One lane takes at most 512 points, so at most 63 cycles: a faster or longer wave is refused, and belongs in the instrument's own LFO.
+- `low` and `high` are numbers, not display text. For a macro, work out the positions from the macro's range: a macro that moves a pitch by ±4 cents over its travel gives ±2 cents between 31.75 and 95.25.
+- Like any automation, the wave stops just short of `to`.
 
 Things to know, all found on Live 12.4.1:
 
@@ -220,3 +267,50 @@ The tool is `stage_levels`, with `apply` for `--set`.
 - A track that made no sound is `silent` and left alone. A gain that is automated is left alone too.
 - Fader automation moves the peak. Measure where the fader is where the target assumes it to be.
 - The meter reads from -70 to +6 dBFS and is Live's peak meter: steady material reads within about 0.1 dB, a very short transient can read low, and it is not a true-peak or loudness figure.
+
+## Exports
+
+Live has no call that exports. You export; the spec says what each file must be, and the `exports` action measures the files against that. Live is not needed for it.
+
+```json
+"exports": [
+  {"name": "Track", "file": "01 PERIHELION.wav",
+   "expect": {"length": "24:00", "lufs": [-22, -20], "true_peak_max_dbtp": -1, "sample_rate": 48000, "bit_depth": 24}},
+  {"name": "Transition stem", "file": "T1_OUT_4min.wav",
+   "expect": {"length": "4:00", "peak_max_dbfs": -6}}
+]
+```
+
+```
+ableton-mcp-session exports spec.json --folder /path/to/the/exported/files
+```
+
+Without `--folder` the files are looked for beside the spec. The tool is `check_exports`. A file that is not there yet is reported as not exported yet; `audit` and `build` say "not checked: exports".
+
+Each export has a `name`, a `file` (a plain file name) and `expect`, an object of checks:
+
+| Check | Value |
+|---|---|
+| `sample_rate`, `bit_depth`, `channels` | whole numbers. A 32-bit float file has `bit_depth` 32 |
+| `length` | seconds or a clock string, within `length_tolerance_s` (0.05 unless given) |
+| `lufs` | integrated loudness: a figure, within `lufs_tolerance` (0.5 unless given), or `[low, high]` |
+| `true_peak_max_dbtp` | the highest true peak allowed (4x oversampled) |
+| `peak_max_dbfs` | the highest sample peak allowed |
+| `head_silence_max_s` | at most this much silence before the sound starts |
+| `tail_silence_min_s`, `tail_silence_max_s` | silence after the sound ends. Silence is below -70 dBFS |
+| `file_name` | the file's name, or a pattern such as `T?_OUT_4min.wav` |
+| `mono_compatible` | `true`: the low end must not cancel when the channels are summed |
+
+A file with samples at full scale fails whether or not anything else was asked.
+
+The same measuring is there for any file, outside a spec:
+
+```
+ableton-mcp-audio measure FILE
+ableton-mcp-audio check FILE --expect '{"lufs": [-22, -20], "true_peak_max_dbtp": -1}'
+ableton-mcp-audio compare FILE REFERENCE
+```
+
+`compare` gives the loudness difference, the gain that would match the two, and how they differ in six frequency bands, loudness range and stereo width once loudness is out of the picture. The tools are `measure_audio_file`, `check_audio_file` and `compare_audio_files`. All of them read a file of any length in pieces; loudness is BS.1770-4.
+
+To measure a stretch of the set without exporting it, `capture_audio` records it onto an audio track of the set (input: Resampling for the main output) and measures the recording. On Windows Live keeps a new recording locked until the set is saved, so the measurement there comes after a save.

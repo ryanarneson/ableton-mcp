@@ -22,10 +22,13 @@ BATCH = 32
 METER_FLOOR_DB, METER_CEILING_DB = -70.0, 6.0          # what Live's meters can show
 LEVEL_TOLERANCE_DB = 0.5
 LEVELS_NOT_CHECKED = "levels (they are read from the meters while Live plays: run the levels action)"
+EXPORTS_NOT_CHECKED = "exports (they are files on disk: run the exports action on the folder they are in)"
 AUTOMATION_BATCH = 8
 AUTOMATION_SAMPLES = 8
-PHASES = ("song", "structure", "devices", "settings", "locators", "automation")
+PHASES = ("song", "structure", "devices", "settings", "clips", "locators", "automation")
 CURVES = ("linear", "hold", "sqrt", "squared", "log")
+LFO_SHAPES = ("sine", "triangle")
+LFO_POINTS_PER_CYCLE, LFO_FEWEST_PER_CYCLE, LFO_MAX_POINTS = 16, 8, 512     # 512 is what one automation write takes
 MONITORING = ("in", "auto", "off")
 KINDS = ("midi", "audio")
 
@@ -81,6 +84,22 @@ def beats(time, tempo):
     if not math.isfinite(time) or time < 0:
         raise ValueError("a time in beats is a number from 0 up")
     return float(time)
+
+
+_NOTE = re.compile(r"([A-Ga-g])([#b]?)(-?\d)")
+_SEMITONES = {"c": 0, "d": 2, "e": 4, "f": 5, "g": 7, "a": 9, "b": 11}
+
+
+def note_number(name):
+    """'F#1' as a MIDI note number, counting middle C as C4 (60). Live's own
+    piano roll calls that note C3, so a name here reads one octave higher
+    than the same key does in Live."""
+    match = _NOTE.fullmatch(name) if isinstance(name, str) else None
+    number = None if match is None else (12 * (int(match.group(3)) + 1) + _SEMITONES[match.group(1).lower()]
+                                         + {"#": 1, "b": -1, "": 0}[match.group(2)])
+    if number is None or not 0 <= number <= 127:
+        raise ValueError("'%s' is not a note name such as F#1 or Bb3 (middle C is C4)" % (name,))
+    return number
 
 
 _DISPLAY = re.compile(r"\s*(-?inf|[-+]?(?:\d+(?:\.\d+)?|\.\d+))\s*([A-Za-z%°]*)\s*")
@@ -294,8 +313,74 @@ def _check_device(check, device, where):
                 check.bad(place + ".on", "must be true or false")
 
 
-def _check_track(check, track, where, section):
-    allowed = {"tracks": ("name", "kind", "color_index", "volume_db", "panning", "mute", "output", "input", "monitoring", "sends", "devices", "level"),
+def _check_clips(check, track, where, tempo):
+    """Arrangement MIDI clips: {name, start, end, notes: [{pitch, start, length, velocity}]}."""
+    if track.get("kind") != "midi":
+        check.bad(where, "only a midi track takes clips")
+    spans = []
+    for number, clip in check.items(track["clips"], where):
+        place = "%s[%d]" % (where, number)
+        if not check.keys(clip, place, ("name", "start", "end", "notes"), ("name", "start", "end", "notes")):
+            continue
+        if "name" in clip:
+            check.text(clip["name"], place + ".name")
+        start = check.time(clip["start"], place + ".start", tempo) if "start" in clip else None
+        end = check.time(clip["end"], place + ".end", tempo) if "end" in clip else None
+        if None in (start, end):
+            continue
+        if end <= start:
+            check.bad(place + ".end", "must be later than the start")
+            continue
+        for other_start, other_end, other in spans:
+            if start < other_end and other_start < end:
+                check.bad(place, "overlaps clip '%s' of the same track" % other)
+        spans.append((start, end, clip.get("name")))
+        notes = check.items(clip.get("notes", []), place + ".notes")
+        if isinstance(clip.get("notes"), list) and not notes:
+            check.bad(place + ".notes", "must list at least one note")
+        for index, note in notes:
+            spot = "%s.notes[%d]" % (place, index)
+            if not check.keys(note, spot, ("pitch", "start", "length", "velocity"), ("pitch",)):
+                continue
+            pitch = note.get("pitch")
+            try:
+                if isinstance(pitch, str):
+                    note_number(pitch)
+                elif "pitch" in note and (isinstance(pitch, bool) or not isinstance(pitch, int) or not 0 <= pitch <= 127):
+                    raise ValueError
+            except ValueError:
+                check.bad(spot + ".pitch", "must be a MIDI note number 0 to 127 or a note name such as F#1 (middle C is C4)")
+            begin = check.time(note["start"], spot + ".start", tempo) if "start" in note else 0.0
+            if begin is not None and begin >= end - start:
+                check.bad(spot + ".start", "must be inside the clip")
+                begin = None
+            if "length" in note:
+                length = check.time(note["length"], spot + ".length", tempo)
+                if length is not None and length <= 0:
+                    check.bad(spot + ".length", "must be above 0")
+                elif None not in (length, begin) and begin + length > end - start + 1e-6:
+                    check.bad(spot + ".length", "runs past the end of the clip")
+            if "velocity" in note:
+                check.number(note["velocity"], spot + ".velocity", 1, 127)
+
+
+def _clips_wanted(track, tempo):
+    """A track's clips in beats, with every note written out in full."""
+    wanted = []
+    for clip in track.get("clips", []):
+        start, end = beats(clip["start"], tempo), beats(clip["end"], tempo)
+        notes = []
+        for note in clip["notes"]:
+            begin = beats(note["start"], tempo) if "start" in note else 0.0
+            notes.append({"pitch": note_number(note["pitch"]) if isinstance(note["pitch"], str) else note["pitch"], "start_time": begin,
+                          "duration": beats(note["length"], tempo) if "length" in note else end - start - begin,
+                          "velocity": note.get("velocity", 100)})
+        wanted.append({"name": clip["name"], "start": start, "end": end, "notes": notes})
+    return wanted
+
+
+def _check_track(check, track, where, section, tempo=120.0):
+    allowed = {"tracks": ("name", "kind", "color_index", "volume_db", "panning", "mute", "output", "input", "monitoring", "sends", "devices", "level", "clips"),
                "returns": ("name", "color_index", "volume_db", "panning", "mute", "devices", "level"),
                "master": ("volume_db", "panning", "devices")}[section]
     required = {"tracks": ("name", "kind"), "returns": ("name",), "master": ()}[section]
@@ -335,6 +420,8 @@ def _check_track(check, track, where, section):
                     check.number(value, place, 0, 1)
     for index, device in check.items(track.get("devices", []), where + ".devices"):
         _check_device(check, device, "%s.devices[%d]" % (where, index))
+    if "clips" in track:
+        _check_clips(check, track, where + ".clips", tempo)
     if "level" in track and section != "master":
         place = where + ".level"
         if check.keys(track["level"], place, ("peak_db", "device", "parameter"), ("peak_db",)):
@@ -356,9 +443,77 @@ def _check_parameter(check, parameter, where):
     check.bad(where, "must be \"volume\", \"panning\", {\"send\": return name} or {\"device\": name, \"parameter\": name}")
 
 
-def _check_lane(check, lane, where, tempo, not_regular):
-    if not check.keys(lane, where, ("track", "parameter", "points"), ("track", "parameter", "points")):
+def _lfo_cycles(lfo, tempo):
+    seconds = (beats(lfo["to"], tempo) - beats(lfo["from"], tempo)) * 60.0 / tempo
+    return seconds * (lfo["rate_hz"] + lfo.get("to_rate_hz", lfo["rate_hz"])) / 2.0
+
+
+def lfo_points(lfo, tempo):
+    """Automation points for a slow LFO: {from, to, rate_hz, low, high} and
+    optionally shape, phase, to_rate_hz and depth_lfo. The wave starts at the
+    middle going up; phase (in cycles) moves that. Points are evenly spaced
+    and joined by straight lines."""
+    start, end = beats(lfo["from"], tempo), beats(lfo["to"], tempo)
+    seconds = (end - start) * 60.0 / tempo
+    rate, last_rate = float(lfo["rate_hz"]), float(lfo.get("to_rate_hz", lfo["rate_hz"]))
+    steps = max(2, min(LFO_MAX_POINTS - 1, int(math.ceil(_lfo_cycles(lfo, tempo) * LFO_POINTS_PER_CYCLE - 1e-9))))
+    middle, swing = (lfo["high"] + lfo["low"]) / 2.0, (lfo["high"] - lfo["low"]) / 2.0
+    depth = lfo.get("depth_lfo")
+    points = []
+    for step in range(steps + 1):
+        at = seconds * step / steps
+        cycle = (lfo.get("phase", 0.0) + rate * at + (last_rate - rate) * at * at / (2.0 * seconds)) % 1.0
+        if lfo.get("shape", "sine") == "sine":
+            wave = math.sin(2.0 * math.pi * cycle)
+        else:
+            wave = 4.0 * cycle if cycle < 0.25 else 2.0 - 4.0 * cycle if cycle < 0.75 else 4.0 * cycle - 4.0
+        if depth:
+            wave *= 1.0 - depth["amount"] * (1.0 - math.sin(2.0 * math.pi * depth["rate_hz"] * at)) / 2.0
+        points.append({"time": start + (end - start) * step / steps, "value": middle + swing * wave, "curve": "linear"})
+    return points
+
+
+def _check_lfo(check, lfo, where, tempo):
+    if not check.keys(lfo, where, ("from", "to", "rate_hz", "to_rate_hz", "low", "high", "shape", "phase", "depth_lfo"),
+                      ("from", "to", "rate_hz", "low", "high")):
         return
+    start = check.time(lfo["from"], where + ".from", tempo) if "from" in lfo else None
+    end = check.time(lfo["to"], where + ".to", tempo) if "to" in lfo else None
+    good = None not in (start, end)
+    if good and end <= start:
+        check.bad(where + ".to", "must be later than from")
+        good = False
+    for key in ("rate_hz", "to_rate_hz"):
+        if key in lfo and not check.number(lfo[key], "%s.%s" % (where, key), 0.0001, 20):
+            good = False
+    for key in ("low", "high"):
+        if key in lfo and not check.number(lfo[key], "%s.%s" % (where, key)):
+            good = False
+    if all(isinstance(lfo.get(key), (int, float)) and not isinstance(lfo.get(key), bool) for key in ("low", "high")) and lfo["high"] <= lfo["low"]:
+        check.bad(where + ".high", "must be above low")
+    if lfo.get("shape", "sine") not in LFO_SHAPES:
+        check.bad(where + ".shape", "must be sine or triangle")
+    if "phase" in lfo:
+        check.number(lfo["phase"], where + ".phase", 0, 1)
+    if "depth_lfo" in lfo and check.keys(lfo["depth_lfo"], where + ".depth_lfo", ("rate_hz", "amount"), ("rate_hz", "amount")):
+        if "rate_hz" in lfo["depth_lfo"]:
+            check.number(lfo["depth_lfo"]["rate_hz"], where + ".depth_lfo.rate_hz", 0.0001, 20)
+        if "amount" in lfo["depth_lfo"]:
+            check.number(lfo["depth_lfo"]["amount"], where + ".depth_lfo.amount", 0, 1)
+    if good and "rate_hz" in lfo:
+        cycles = _lfo_cycles(lfo, tempo)
+        if cycles * LFO_FEWEST_PER_CYCLE > LFO_MAX_POINTS - 1:
+            check.bad(where, "is too fast to write as automation: %.0f cycles, and at most %d fit. Shorten the stretch, "
+                      "or use the instrument's own LFO for a rate like this" % (cycles, (LFO_MAX_POINTS - 1) // LFO_FEWEST_PER_CYCLE))
+
+
+def _check_lane(check, lane, where, tempo, not_regular):
+    if not check.keys(lane, where, ("track", "parameter", "points", "lfo"), ("track", "parameter")):
+        return
+    if ("points" in lane) == ("lfo" in lane):
+        check.bad(where, "needs exactly one of points and lfo")
+    if "lfo" in lane:
+        _check_lfo(check, lane["lfo"], where + ".lfo", tempo)
     if "track" in lane and check.text(lane["track"], where + ".track") and lane["track"] in not_regular:
         check.bad(where + ".track", "is a return track; Live can only automate regular tracks through this route")
     if "parameter" in lane:
@@ -434,7 +589,7 @@ def _check_state_table(check, table, tempo, not_regular):
 def parse_spec(data):
     """Check a spec and return it with every optional part filled in. Raises SpecError."""
     check = _Check()
-    if not check.keys(data, "", ("name", "tempo", "tracks", "returns", "master", "locators", "automation", "state_table", "manual", "measure")):
+    if not check.keys(data, "", ("name", "tempo", "tracks", "returns", "master", "locators", "automation", "state_table", "manual", "measure", "exports")):
         raise SpecError(check.problems)
     tempo = data.get("tempo")
     if tempo is not None and not check.number(tempo, "tempo", 20, 999):
@@ -447,7 +602,7 @@ def parse_spec(data):
         seen = set()
         for index, track in check.items(data.get(section, []), section):
             where = "%s[%d]" % (section, index)
-            _check_track(check, track, where, section)
+            _check_track(check, track, where, section, nominal)
             name = track.get("name") if isinstance(track, dict) else None
             if isinstance(name, str):
                 if name in seen:
@@ -481,9 +636,28 @@ def parse_spec(data):
             check.bad("measure.tolerance_db", "must be above 0 and at most 12")
     elif window is None and targets:
         check.bad("measure", "is required when a track has a level target: {\"from\": time, \"seconds\": how long to play}")
+    files = set()
+    for index, export in check.items(data.get("exports", []), "exports"):
+        where = "exports[%d]" % index
+        if not check.keys(export, where, ("name", "file", "expect"), ("name", "file", "expect")):
+            continue
+        if "name" in export:
+            check.text(export["name"], where + ".name")
+        if "file" in export and check.text(export["file"], where + ".file"):
+            if not _FILE_NAME.fullmatch(export["file"]):
+                check.bad(where + ".file", "must be a plain file name, without a folder")
+            elif export["file"].lower() in files:
+                check.bad(where + ".file", "is the file of another export")
+            files.add(export["file"].lower())
+        if "expect" in export:
+            from . import export_checks
+            try:
+                export_checks.expectations(export["expect"])
+            except ValueError as error:
+                check.bad(where + ".expect", str(error))
     if check.problems:
         raise SpecError(check.problems)
-    return {"name": data.get("name"), "tempo": None if tempo is None else float(tempo),
+    return {"name": data.get("name"), "tempo": None if tempo is None else float(tempo), "exports": list(data.get("exports", [])),
             "tracks": list(data.get("tracks", [])), "returns": list(data.get("returns", [])), "master": data.get("master"),
             "locators": list(data.get("locators", [])), "automation": list(data.get("automation", [])),
             "state_table": data.get("state_table"), "manual": list(data.get("manual", [])), "measure": data.get("measure")}
@@ -528,8 +702,9 @@ def lanes_from_state_table(table, tempo):
 
 def _all_lanes(spec, tempo):
     lanes = [{"track": lane["track"], "parameter": lane["parameter"],
-              "points": [{"time": beats(point["time"], tempo), "value": point["value"], "curve": point.get("curve", "linear")}
-                         for point in lane["points"]]} for lane in spec["automation"]]
+              "points": lfo_points(lane["lfo"], tempo) if "lfo" in lane else
+              [{"time": beats(point["time"], tempo), "value": point["value"], "curve": point.get("curve", "linear")}
+               for point in lane["points"]]} for lane in spec["automation"]]
     if spec["state_table"]:
         lanes += lanes_from_state_table(spec["state_table"], tempo)
     return lanes
@@ -685,7 +860,63 @@ def read_state(spec, live):
                 extra.append((detail["sidechain"], index, ("get_device_routing", where)))
     for (holder, index, _), answer in zip(extra, live.read([read for _, _, read in extra])):
         holder[index] = answer
+    _read_clips(spec, state, live)
     return state
+
+
+def _read_clips(spec, state, live):
+    """The Arrangement clips of each track the spec gives clips, and the notes
+    of those that stand where the spec puts one."""
+    tempo = spec["tempo"] or state["tempo"]
+    holders = [(state["detail"][("track", track["name"])], _clips_wanted(track, tempo))
+               for track in spec["tracks"] if track.get("clips") and ("track", track["name"]) in state["detail"]]
+    listed = live.read([("get_arrangement_clips", {"track_index": detail["row"]["track_index"]}) for detail, _ in holders])
+    reads = []
+    for (detail, wanted), answer in zip(holders, listed):
+        detail["clips"], detail["notes"] = answer, {}
+        for clip in answer.get("clips", []):
+            if clip.get("is_midi_clip") and any(abs(clip["start_time"] - want["start"]) < 0.01 and clip.get("name") == want["name"] for want in wanted):
+                reads.append((detail, clip["clip_index"], ("get_notes", {
+                    "track_index": detail["row"]["track_index"], "location": "arrangement", "clip_index": clip["clip_index"],
+                    "clip_id": clip.get("target_id")})))
+    for (detail, index, _), answer in zip(reads, live.read([read for _, _, read in reads])):
+        detail["notes"][index] = answer
+
+
+def _clip_differences(track, where, detail, tempo):
+    listed = detail.get("clips") or {}
+    target = dict(_address(detail["row"]), target_id=detail["row"].get("target_id"))
+    for want in _clips_wanted(track, tempo):
+        label = "%s / clip '%s'" % (where, want["name"])
+        if "error" in listed:
+            yield _Diff("clips", label, "exists", True, None, reason=listed["error"])
+            continue
+        clips = listed.get("clips", [])
+        here = [clip for clip in clips if abs(clip["start_time"] - want["start"]) < 0.01 and clip.get("name") == want["name"]]
+        if not here:
+            blocking = [clip for clip in clips if clip["start_time"] < want["end"] - 1e-6 and want["start"] < clip["end_time"] - 1e-6]
+            if blocking:
+                yield _Diff("clips", label, "exists", True, False, reason="clip '%s' (beat %g to %g) is in the way, and nothing is "
+                            "written over a clip; move or delete it in Live" % (blocking[0].get("name"), blocking[0]["start_time"], blocking[0]["end_time"]))
+            else:
+                yield _Diff("clips", label, "exists", True, False, ("edit_arrangement_clip", dict(
+                    target, action="create", start_time=want["start"], length=want["end"] - want["start"], name=want["name"],
+                    notes=want["notes"])), "created from beat %g to %g with %d note(s)" % (want["start"], want["end"], len(want["notes"])))
+            continue
+        clip = here[0]
+        if abs(clip["end_time"] - want["end"]) >= 0.01:
+            yield _Diff("clips", label, "end", want["end"], clip["end_time"],
+                        reason="the clip is there with another length; change it in Live, or delete the clip and build again")
+        held = detail["notes"].get(clip["clip_index"]) or {}
+        if "error" in held:
+            yield _Diff("clips", label, "notes", "readable", None, reason=held["error"])
+            continue
+        def key(note):
+            return (int(note["pitch"]), round(float(note["start_time"]), 3), round(float(note["duration"]), 3), int(round(note["velocity"])))
+        found, wanted = sorted(key(note) for note in held.get("notes", [])), sorted(key(note) for note in want["notes"])
+        if found != wanted:
+            yield _Diff("clips", label, "notes", "%d note(s) as the spec lists them" % len(wanted), "%d note(s) that differ" % len(found),
+                        reason="notes are not removed from here; change them in Live, or delete the clip and build again")
 
 
 def _problems(spec, state):
@@ -938,6 +1169,9 @@ def differences(spec, state):
             for diff in _device_settings(device, label, chain[position], detail["properties"].get(index),
                                          detail["sidechain"].get(index), target, on_device):
                 yield diff
+        if section == "track" and track.get("clips"):
+            for diff in _clip_differences(track, where, detail, tempo):
+                yield diff
         if placed != sorted(placed):
             yield _Diff("devices", where, "device order", [_device_names(d)[0] for d in track.get("devices", [])],
                         [found.get("name") for found in chain], reason="the devices are there but in another order; move them by hand")
@@ -1057,6 +1291,8 @@ def audit(spec, send):
             found += automation_differences(spec, state, live)
     if _level_targets(spec):
         skipped.append(LEVELS_NOT_CHECKED)
+    if spec["exports"]:
+        skipped.append(EXPORTS_NOT_CHECKED)
     return _report(spec, state, found, skipped=skipped)
 
 
@@ -1287,6 +1523,8 @@ def build(spec, send, sleep=None):
             found += automation_differences(spec, state, live)
     if _level_targets(spec):
         skipped.append(LEVELS_NOT_CHECKED)
+    if spec["exports"]:
+        skipped.append(EXPORTS_NOT_CHECKED)
     return _report(spec, state, found, applied, failed, skipped)
 
 
@@ -1416,6 +1654,58 @@ def describe_levels(report):
     return "\n".join(lines)
 
 
+# ── exports ──────────────────────────────────────────────────────────────────
+
+def exports(spec, folder):
+    """Measure each exported file the spec lists, in `folder`, against what
+    the spec asks of it. Reads files only; Live is not needed."""
+    import os
+    from . import export_checks
+    if not spec["exports"]:
+        raise Refused(["the spec has no exports: list them as \"exports\": [{\"name\", \"file\", \"expect\": {...}}]"])
+    if not os.path.isdir(folder):
+        raise Refused(["%s is not a folder" % folder])
+    try:
+        from .ears import whole_file
+    except ImportError:
+        raise Refused(["measuring audio files needs the analysis extras: install ableton-mcp[analysis]"])
+    rows = []
+    for export in spec["exports"]:
+        row = {"name": export["name"], "file": export["file"], "status": "missing", "checks": []}
+        path = os.path.join(os.path.abspath(folder), export["file"])
+        if os.path.isfile(path):
+            try:
+                result = export_checks.judge(whole_file.measure_file(path), export_checks.expectations(export["expect"]))
+            except ValueError as error:
+                row.update(status="unreadable", reason=str(error))
+            else:
+                loud = result["measured"]["loudness"]
+                row.update(status="ok" if result["passed"] else "failed", checks=result["checks"], duration_s=result["measured"]["duration_s"],
+                           integrated_lufs=loud["integrated_lufs"], true_peak_dbtp=loud["true_peak_dbtp"],
+                           sample_peak_dbfs=loud["sample_peak_dbfs"], loudness_range_lu=loud["loudness_range_lu"])
+        rows.append(row)
+    return {"spec": spec["name"], "complete": all(row["status"] == "ok" for row in rows), "folder": folder, "exports": rows}
+
+
+def describe_exports(report):
+    """An exports report as lines a person can read."""
+    lines = ["%s: exports %s (in %s)" % (report["spec"] or "session", "pass" if report["complete"] else "do NOT pass yet", report["folder"])]
+    for row in report["exports"]:
+        label = "%s (%s)" % (row["name"], row["file"])
+        if row["status"] == "missing":
+            lines.append("  diff  %s: not exported yet" % label)
+        elif row["status"] == "unreadable":
+            lines.append("  STUCK %s: %s" % (label, row["reason"]))
+        else:
+            figures = "%s LUFS, true peak %s dBTP, %g s" % (row["integrated_lufs"], row["true_peak_dbtp"], row["duration_s"])
+            if row["status"] == "ok":
+                lines.append("  ok    %s: %s" % (label, figures))
+            for check in row["checks"]:
+                if not check["ok"]:
+                    lines.append("  diff  %s: %s is %s, wanted %s" % (label, check["check"], check["found"], check["wanted"]))
+    return "\n".join(lines)
+
+
 # ── command line ─────────────────────────────────────────────────────────────
 
 def describe(report):
@@ -1437,22 +1727,30 @@ def describe(report):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Build the open Live set from a session spec, or audit it against one.")
-    parser.add_argument("action", choices=("audit", "build", "check", "levels"),
+    parser.add_argument("action", choices=("audit", "build", "check", "levels", "exports"),
                         help="audit: compare, change nothing. build: write what differs. check: only check the spec file. "
-                             "levels: play the spec's measure window and compare each track's peak with its target.")
+                             "levels: play the spec's measure window and compare each track's peak with its target. "
+                             "exports: measure the exported files the spec lists (no Live needed).")
     parser.add_argument("spec", help="path to the spec (JSON)")
     parser.add_argument("--target", help="a named Live from targets.json (default: ABLETON_TARGET or this machine)")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
     parser.add_argument("--set", action="store_true", help="with levels: turn each track's gain device to reach its target")
+    parser.add_argument("--folder", help="with exports: the folder the exported files are in (default: the spec's own folder)")
     options = parser.parse_args(argv)
     if options.set and options.action != "levels":
         parser.error("--set goes with the levels action")
+    if options.folder and options.action != "exports":
+        parser.error("--folder goes with the exports action")
     try:
         spec = load_spec(options.spec)
         if options.action == "check":
             print("The spec is well formed.")
             return 0
         import os
+        if options.action == "exports":
+            report = exports(spec, options.folder or os.path.dirname(os.path.abspath(options.spec)))
+            print(json.dumps(report, indent=2) if options.json else describe_exports(report))
+            return 0 if report["complete"] else 1
         if options.target:
             os.environ["ABLETON_TARGET"] = options.target
         from . import server

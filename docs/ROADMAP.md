@@ -81,6 +81,8 @@ What the guide asks for that a spec cannot do yet, in the order the guide leans 
 - Third-party plugin patches live in the plugin's own window.
 - MIDI clips with per-note probability and scale mode; audio imports; the Spine session's album-length automation of device parameters from the Rack Sheets.
 
+Added since: a MIDI track's Arrangement clips and their notes (`clips`; a missing clip is created, one that differs is reported and left, nothing is written over a clip), and slow LFOs as automation (`lfo` on a lane: rate, low, high, stretch, with shape, phase, a changing rate and a depth LFO). The guide's rates below about 0.05 Hz are too slow for most instrument LFOs; a lane takes 512 points, so at most 63 cycles. Not yet: per-note probability, audio clips, LFO ends given as display text.
+
 ## Phase 5c — Beyond the scripting API
 For what the API cannot do. Each route needs a spike before it is promised.
 Done first (script 1.16.0, 78 tools): macro mapping by preset file, chosen over generating racks from nothing because Vital, Pigments and Pro-R 2 expose no parameters to Live until they are Configured by hand.
@@ -116,11 +118,16 @@ Done first, because the guide trial showed levels matter most (script 1.15.0, 77
 - Found on the way: creating an Arrangement clip moves the playhead to the clip's start a moment after the call returns, so putting it back at once was undone. `edit_arrangement_clip` now waits two ticks and puts it back again.
 - Not possible this way: gain reduction of a compressor (the API does not expose it), true peak, loudness. Those need audio, which is the rest of this phase.
 
+Second part (script 1.17.0, 83 tools):
+- Whole-file measurement with no length limit (`measure_audio_file`, `ableton-mcp-audio measure`): the file is read in pieces, so a 24-minute track costs no more memory than a short one. Integrated, short-term and momentary LUFS (BS.1770-4), loudness range, true peak and where it is, format, silence at head and tail, clipped samples, stereo correlation and width, energy in six bands. The figures agree with the two-minute analyser on short signals; an 18-minute 44.1 kHz file took 28 seconds.
+- Export checks: `check_audio_file` holds a file against a list of expectations; a session spec lists its `exports` with what each must be, checked by `check_exports` / `ableton-mcp-session exports`. The user still presses Export.
+- Reference comparison at matched loudness (`compare_audio_files`): loudness difference, the gain that matches, and the difference per band, in loudness range and in width.
+- Recording inside Live, the same on Mac and PC with no outside routing (`capture_audio`, script command `record_arrangement`): an audio track whose input is Resampling records the main output. Found on Live 12.4.1: setting `record_mode` and calling `start_playing` records from the start marker; with a Count-In set in Live, `is_playing` stays false and `is_counting_in` is true until the bar is over, so the script waits that out; the file holds the stretch and nothing else (the new clip's `start_marker` is its place in the bar, not an offset into the file); other armed tracks would record too, so the command refuses while any is armed. **On Windows Live holds a new recording open, denying all other readers, after recording has stopped and the track is disarmed**, so the file cannot be measured at once. After the set was saved and Live restarted the files were trimmed to length and readable (the two were done together, so which of them releases the file is not separated); `capture_audio` says to save and gives the call to make afterwards. Not tried on the Mac, where files are not locked this way but the file's header may not be final.
+- Clips and slow LFOs in session specs are listed under Phase 5b.
+
 Still to do:
-- Listening loop that works on both Mac and PC with no manual routing each time. Today's capture is macOS-only, so prefer a Max for Live tap device (included in Suite, same on both) or resample-track capture.
-- Whole-file measurement with no length limit: integrated and short-term LUFS, true peak, loudness range, correlation.
-- Bounce via real-time resample capture (Live has no export API). For a final export the user presses Export; the MCP sets the range and then checks the file (rate, bit depth, headroom, tails, loudness, name).
-- Reference-track comparison at matched loudness; gain staging to a measured target.
+- Confirm when Live releases a new recording, on both machines; if a save is what does it, saving belongs to the menu-and-key driving of Phase 5c.
+- Setting the export range for the user, and gain staging of the master to a loudness target.
 - Audio-to-MIDI conversion.
 
 ## Phase 7 — Offline audio preparation

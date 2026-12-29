@@ -26,6 +26,7 @@ ableton-mcp = "MCP_Server.server:main"
 ableton-mcp-install-script = "MCP_Server.remote_script_install:main"
 ableton-mcp-remote = "MCP_Server.remote_setup:main"
 ableton-mcp-session = "MCP_Server.session_builder:main"
+ableton-mcp-audio = "MCP_Server.audio_files:main"
 
 [build-system]
 requires = ["setuptools>=61.0", "wheel"]
