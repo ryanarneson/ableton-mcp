@@ -13,10 +13,11 @@ Every step looks at what Live shows before the next one. Anything unexpected
 stops the sequence and is left for the user, with the window named.
 
 Tried on Windows with Live 12.4.1 (also from WSL, through powershell.exe).
-The Mac driver is written from Apple's documented interfaces and has not been
-run against Live yet.
+The Mac driver was tried on macOS 26 with Live 12 Suite (docs/mac-test.md has
+the results).
 """
 import base64
+import glob
 import json
 import math
 import os
@@ -251,7 +252,7 @@ def _top(state):
 
 
 def export(desktop, send, path, start, length, sleep=time.sleep, exists=None, size=None, folder_exists=None, timeout_s=None,
-           clock=time.monotonic):
+           clock=time.monotonic, written=None):
     """Export `length` beats from beat `start` of the Arrangement to the new file `path`.
 
     The stretch is marked with the loop brace (put back afterwards), selected
@@ -263,6 +264,9 @@ def export(desktop, send, path, start, length, sleep=time.sleep, exists=None, si
     exists = exists or (lambda found: os.path.exists(_local(found)))
     size = size or (lambda found: os.path.getsize(_local(found)))
     folder_exists = folder_exists or (lambda found: os.path.isdir(_local(found)))
+    # What Live wrote when the dialog's File Type is not WAV: the name with that type's ending after it.
+    written = written or (lambda found: [found + other[len(_local(found)):] for other in sorted(glob.glob(glob.escape(_local(found)) + ".*"))
+                                         if not other.lower().endswith(".asd")])
     parts = _split(path)
     if parts is None:
         raise Refused("the file must be given as a full path on the Live machine, such as C:\\Music\\Out\\T1.wav")
@@ -303,6 +307,9 @@ def export(desktop, send, path, start, length, sleep=time.sleep, exists=None, si
             top = _top(state)
             if len(state["windows"]) == 1 and exists(path):
                 return {"exported": True, "file": path, "bytes": size(path), "from_beat": float(start), "length_beats": float(length)}
+            if len(state["windows"]) == 1 and written(path):
+                raise Refused("Live wrote %s, not a WAV: the export dialog's File Type is set to something else. Choose WAV there "
+                              "once by hand (Live remembers it); the file is left where it is" % written(path)[0])
             if len(state["windows"]) > 1 and not any(known in top for known in (PROGRESS, EXPORT_DIALOG, SAVE_DIALOG)):
                 raise Refused("Live is showing %s instead of exporting; it is left for you to answer" % _named(top))
             if clock() - began >= allowed:
@@ -468,7 +475,8 @@ class WindowsDesktop:
 # System Events' accessibility calls, through osascript. Every text (menu labels, folder, file name) reaches the
 # script as an argument, never as part of it, and is set into a field, never typed. Needs the program that runs
 # this (Terminal, or Claude) to be allowed under System Settings > Privacy & Security > Accessibility.
-# Written from the documented interface; not yet run against Live on a Mac.
+# Tried against Live 12 Suite on macOS 26: a file panel there is a window titled "Save" or "Open", known by its
+# identifier (save-panel, open-panel), with its fields inside a split group.
 
 _MAC_WINDOWS = """
 on liveWindows()
@@ -477,12 +485,28 @@ on liveWindows()
     if exists process "Live" then
       tell process "Live"
         repeat with w in windows
-          set title to ""
+          set shown to ""
           try
-            set title to (name of w) as text
+            set shown to (name of w) as text
           end try
-          if title is "missing value" then set title to ""
-          set out to out & "W:" & title & linefeed
+          if shown is "missing value" then set shown to ""
+          -- The main window: its close button says whether the set has unsaved changes. Its title is the bare
+          -- set name, so it is given the form Live's title has on Windows.
+          try
+            set dirty to value of attribute "AXEdited" of (first button of w whose subrole is "AXCloseButton")
+            if dirty is true then set shown to shown & "*"
+            set shown to shown & " - Ableton Live"
+          end try
+          -- A file panel is titled just "Save" or "Open"; what it is for stands in its message text.
+          try
+            repeat with place in ({w} & (splitter groups of w))
+              try
+                set said to value of (first static text of place whose value of attribute "AXIdentifier" is "_messageTextField")
+                set shown to shown & " (" & said & ")"
+              end try
+            end repeat
+          end try
+          set out to out & "W:" & shown & linefeed
         end repeat
       end tell
     end if
@@ -495,6 +519,41 @@ _MAC_SCRIPTS = {
     "look": """
 on run argv
   return my liveWindows()
+end run
+""",
+    "probe": """
+on run argv
+  set out to ""
+  tell application "System Events"
+    if not (exists process "Live") then return "P:Live is not running"
+    tell process "Live"
+      set w to window 1
+      repeat with a in (attributes of w)
+        set n to (name of a) as text
+        if n contains "dit" or n contains "ocument" or n contains "odif" then
+          set v to "?"
+          try
+            set v to (value of a) as text
+          end try
+          set out to out & "P:window " & n & " = " & v & linefeed
+        end if
+      end repeat
+      repeat with b in (buttons of w)
+        repeat with a in (attributes of b)
+          set n to (name of a) as text
+          if n contains "dit" or n contains "odif" then
+            set v to "?"
+            try
+              set v to (value of a) as text
+            end try
+            set out to out & "P:button " & n & " = " & v & linefeed
+          end if
+        end repeat
+      end repeat
+    end tell
+  end tell
+  if out is "" then return "P:nothing found"
+  return out
 end run
 """,
     "menu": """
@@ -558,12 +617,37 @@ on run argv
       delay 0.3
       try
         if not frontmost then error "Live could not be brought to the front"
-        if ((name of window 1) as text) contains (item 1 of argv) then
+        set panelId to ""
+        try
+          set panelId to (value of attribute "AXIdentifier" of window 1) as text
+        end try
+        if panelId is "save-panel" or panelId is "open-panel" or ((name of window 1) as text) contains (item 1 of argv) then
           set panel to window 1
         else if exists sheet 1 of window 1 then
           set panel to sheet 1 of window 1
         else
           error "the save dialog was not found"
+        end if
+        -- The name field (a save panel has one, an open panel has none) and the default button, which
+        -- the panel keeps inside a split group.
+        set nameField to missing value
+        set okButton to missing value
+        repeat with place in ({panel} & (splitter groups of panel))
+          try
+            set nameField to (first text field of place whose value of attribute "AXIdentifier" is "saveAsNameTextField")
+          end try
+          try
+            set okButton to (first button of place whose value of attribute "AXIdentifier" is "OKButton")
+          end try
+        end repeat
+        if okButton is missing value then error "the dialog's default button was not found"
+        set goal to (item 2 of argv)
+        if nameField is missing value then
+          if goal ends with "/" then
+            set goal to goal & (item 3 of argv)
+          else
+            set goal to goal & "/" & (item 3 of argv)
+          end if
         end if
         keystroke "g" using {command down, shift down}
         delay 0.8
@@ -573,16 +657,20 @@ on run argv
           error "the dialog's Go to Folder field did not open"
         end if
         if exists text field 1 of goto then
-          set value of text field 1 of goto to (item 2 of argv)
+          set value of text field 1 of goto to goal
         else
-          set value of combo box 1 of goto to (item 2 of argv)
+          set value of combo box 1 of goto to goal
         end if
-        delay 0.4
+        delay 0.5
         key code 36
-        delay 0.8
-        set value of text field 1 of panel to (item 3 of argv)
-        delay 0.3
-        click button "Save" of panel
+        delay 1
+        if exists sheet 1 of panel then error "the dialog did not go to " & goal
+        if nameField is not missing value then
+          set value of nameField to (item 3 of argv)
+          delay 0.3
+        end if
+        if not (enabled of okButton) then error "the dialog's default button is switched off for " & goal
+        click okButton
       on error what
         set problem to "REFUSED " & what & linefeed
       end try
@@ -616,6 +704,11 @@ class MacDesktop:
 
     def look(self):
         return self._ask("look")
+
+    def probe(self):
+        """What Live's front window says about its file and unsaved changes (to find out how this Live reports them)."""
+        done = self.run([self.osascript, "-e", _MAC_SCRIPTS["probe"]], capture_output=True, text=True, timeout=60)
+        return [line[2:] for line in (done.stdout or "").split("\n") if line.startswith("P:")] or [(done.stderr or "no output").strip()[:300]]
 
     def menu(self, top, *labels):
         """Click the command under `top` in Live's menu bar that carries the first of `labels` the menu has."""
@@ -651,8 +744,9 @@ def main(argv=None):
     (N is the track's number in Live, counted from 1)."""
     import argparse
     parser = argparse.ArgumentParser(prog="python -m MCP_Server.live_keys", description="Drive Live's own menus on this machine.")
-    parser.add_argument("action", choices=("look", "save") + FREEZE_ACTIONS)
-    parser.add_argument("track", nargs="?", type=int, help="for freeze, unfreeze and flatten: the track's number, from 1")
+    parser.add_argument("action", choices=("look", "save", "probe", "copy") + FREEZE_ACTIONS)
+    parser.add_argument("track", nargs="?", help="for freeze, unfreeze and flatten: the track's number, from 1; "
+                                                 "for copy: the full path of the new .als (File > Save a Copy)")
     args = parser.parse_args(argv)
     try:
         driver = desktop()
@@ -661,11 +755,21 @@ def main(argv=None):
             print("Live shows:" if windows else "Live is not running here (no window of it was found)")
             for number, window in enumerate(windows):
                 print("  " + window + ("   (in front)" if number == len(windows) - 1 and len(windows) > 1 else ""))
+        elif args.action == "probe":
+            if not hasattr(driver, "probe"):
+                raise Refused("probe is for the Mac driver only")
+            for line in driver.probe():
+                print(line)
         elif args.action == "save":
             print(json.dumps(save(driver)))
+        elif args.action == "copy":
+            if not args.track:
+                raise Refused("give the full path of the new .als")
+            print(json.dumps(save_as(driver, args.track, copy=True)))
         else:
-            if not args.track or args.track < 1:
+            if not (args.track or "").isdigit() or int(args.track) < 1:
                 raise Refused("give the track's number, counted from 1")
+            args.track = int(args.track)
             from .server import get_ableton_connection
             connection = get_ableton_connection()
             print(json.dumps(freeze(driver, lambda command, params=None: connection.send_command(command, params or {}),
