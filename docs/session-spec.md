@@ -269,6 +269,39 @@ The tool is `stage_levels`, with `apply` for `--set`.
 - Fader automation moves the peak. Measure where the fader is where the target assumes it to be.
 - The meter reads from -70 to +6 dBFS and is Live's peak meter: steady material reads within about 0.1 dB, a very short transient can read low, and it is not a true-peak or loudness figure.
 
+## Master loudness
+
+The master can be given a loudness to reach. Loudness (LUFS) is not something a meter shows: a stretch of the set is recorded inside Live and the file is measured.
+
+```json
+"tracks": [{"name": "Print", "kind": "audio", "input": "Resampling", "monitoring": "off"}],
+"master": {
+  "devices": [{"device": "Utility", "name": "Level"}],
+  "loudness": {"lufs": [-20, -16], "true_peak_max_dbtp": -1, "from": "4:00", "seconds": 60, "capture": "Print"}
+}
+```
+
+```
+ableton-mcp-session loudness spec.json          # record the stretch, compare its loudness with the target
+ableton-mcp-session loudness spec.json --set    # also turn the master's gain device, then record once more to confirm
+```
+
+The tool is `stage_loudness`, with `apply` for `--set`. `audit` and `build` say "not checked: loudness".
+
+| Field | Meaning |
+|---|---|
+| `lufs` | the integrated loudness wanted: one number (met within `tolerance`, 0.5 LU unless given) or a range `[low, high]`. A range is aimed at its middle |
+| `from`, `seconds` | the stretch that is recorded (at most 3600 s). It is heard while it records, and the run takes that long, twice with `--set` |
+| `capture` | an audio track of the spec to record onto. Give it `"input": "Resampling"` and `"monitoring": "off"`; it must have no clip in the stretch |
+| `true_peak_max_dbtp` | optional. A master that is in range but peaks above this is reported as `peak`: at that loudness it needs a limiter, which is yours to set |
+| `device`, `parameter` | the gain to turn: the device named `Level` and its parameter `Output` (a Utility) unless given |
+
+- The take is taken off the capture track again once it is measured, so the same stretch can be recorded as often as needed. Its files stay in the project's `Samples/Recorded` and `Samples/Processed/Crop`; clear them out when you are done.
+- Loudness of a short stretch is the loudness of that stretch. For a figure that means the track, record the whole of it, or measure the export (below).
+- The gain device should come after anything that reacts to level. If the loudness does not follow the gain (a limiter or compressor after it), that is reported with the reason and not tried again.
+- Sound that is not the same on each pass (free-running oscillators, slow LFOs, random modulation) gives a different figure each time: about 1 LU over 6 seconds of a single synth note in the trial. That is reported as such; a longer stretch or a range settles it.
+- Live must run on the machine of the MCP server, which reads the recorded file.
+
 ## Exports
 
 Live has no call that exports. You export; the spec says what each file must be, and the `exports` action measures the files against that. Live is not needed for it.

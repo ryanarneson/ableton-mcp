@@ -125,9 +125,13 @@ Second part (script 1.17.0, 83 tools):
 - Recording inside Live, the same on Mac and PC with no outside routing (`capture_audio`, script command `record_arrangement`): an audio track whose input is Resampling records the main output. Found on Live 12.4.1: setting `record_mode` and calling `start_playing` records from the start marker; with a Count-In set in Live, `is_playing` stays false and `is_counting_in` is true until the bar is over, so the script waits that out; the file holds the stretch and nothing else (the new clip's `start_marker` is its place in the bar, not an offset into the file); other armed tracks would record too, so the command refuses while any is armed. **On Windows Live holds a new recording open, denying all other readers, after recording has stopped and the track is disarmed**, so the file cannot be measured at once. A save (Ctrl+S, sent to Live's window) does not release it; closing Live does. **Cropping the clip does** (`Clip.crop()`): Live writes the clip's stretch to a new file in `Samples/Processed/Crop`, lets go of both files, and puts a new clip in the old one's place a tick later. `record_arrangement` crops every take (script 1.18.0), and `capture_audio` measured a take at once on Windows. Not tried on the Mac, where files are not locked this way but the file's header may not be final.
 - Clips and slow LFOs in session specs are listed under Phase 5b.
 
+Third part (script 1.18.0, 88 tools):
+- A recorded take is cropped by the script, which is what makes its file readable while Live is open on Windows (see above); `capture_audio` measured a take at once in Live.
+- The master's loudness as a spec target (`master.loudness`; `stage_loudness` / `ableton-mcp-session loudness --set`): the stretch is recorded onto a Resampling track, measured, the master's gain device turned by the difference and the stretch recorded again. The take is removed from the track each time (`record_arrangement` stop with `keep: false`). In Live: -6.8 LUFS measured, Level turned by -9.2 dB, -16.7 and -15.5 LUFS on the next two passes; a single Vital note differs by about 1 LU between 6-second passes, which the report now says instead of blaming a limiter.
+
 Still to do:
-- Setting the export range for the user, and gain staging of the master to a loudness target.
-- Audio-to-MIDI conversion.
+- Setting the export range for the user. How Live's export dialog picks its range can only be seen by opening it, so this moves to the menu and key driving of Phase 5c.
+- Audio-to-MIDI conversion: no guide asks for it; dropped unless that changes.
 
 ## Phase 7 — Offline audio preparation (done, 86 tools)
 No Live needed; plain file tools. See [audio-preparation.md](audio-preparation.md). `ableton-mcp-audio` gained the actions; the tools are `prepare_audio_file`, `check_file_names` and `licence_log`.

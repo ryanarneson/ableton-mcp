@@ -48,7 +48,7 @@ ExpectedClass = Annotated[Optional[str], Field(description="Optional extra check
 
 # Tools that are carried out by this server through many script commands,
 # rather than being one script command of the same name.
-SERVER_SIDE_TOOLS = frozenset(("audit_session", "build_session", "measure_levels", "stage_levels",
+SERVER_SIDE_TOOLS = frozenset(("audit_session", "build_session", "measure_levels", "stage_levels", "stage_loudness",
                               "measure_audio_file", "check_audio_file", "compare_audio_files", "check_exports", "capture_audio",
                               "prepare_audio_file", "check_file_names", "licence_log", "vital_patch"))
 
@@ -278,6 +278,17 @@ DESCRIPTIONS = {
         "off_by_db and status ok, set, off, silent (nothing sounded), stuck (with the reason) or missing. "
         "A level that does not follow its gain is reported, not chased. audit_session and build_session do not "
         "measure levels."),
+    "stage_loudness": (
+        "Compare how loud the master is with the loudness target its session spec gives it (master.loudness: "
+        "{lufs, from, seconds, capture}; docs/session-spec.md). Give exactly one of spec_path or spec. Loudness "
+        "cannot be read from a meter: the stretch is recorded onto the spec's capture track (an audio track with "
+        "input Resampling), the file is measured and the take is taken off the track again (its file stays in the "
+        "project). The set is heard and the call takes as long as the stretch; it refuses while Live is playing. "
+        "With apply=true a master outside the range has its gain device (a Utility named Level unless the spec "
+        "says otherwise) turned by the difference and the stretch is recorded once more to confirm. Reports "
+        "target_lufs [low, high], found_lufs, off_by_lu, true_peak_dbtp and status ok, set, off, silent, "
+        "stuck or peak (in range but over true_peak_max_dbtp). Loudness that does not follow the gain, as "
+        "behind a limiter, is reported, not chased. Live must run on the machine of this server, which reads the file."),
     "build_session": (
         "Make the open Live set match a session spec (docs/session-spec.md), then check it. Give exactly one of "
         "spec_path or spec, as for audit_session; run audit_session first to see what would change. Things are "
@@ -857,6 +868,15 @@ def register_tools(mcp, get_connection):
         from . import session_builder
         return await run_session(lambda parsed, send_command: session_builder.levels(parsed, send_command, apply=bool(apply)),
                                  spec_path, spec, needs=("batch", "get_structure", "watch_meters"))
+
+    @tool
+    async def stage_loudness(
+        spec_path: SpecPath = None, spec: SpecObject = None,
+        apply: Annotated[Optional[bool], Field(description="true turns the master's gain device to reach the target; omitted or false only measures.")] = None,
+    ) -> str:
+        from . import session_builder
+        return await run_session(lambda parsed, send_command: session_builder.loudness(parsed, send_command, apply=bool(apply)),
+                                 spec_path, spec, needs=("batch", "get_structure", "record_arrangement"))
 
     # ── audio files ──────────────────────────────────────────────────────────
     async def with_ears(work) -> str:

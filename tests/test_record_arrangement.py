@@ -18,6 +18,9 @@ class Track:
         self.name, self.has_audio_input, self.can_be_armed, self.arm = name, audio, armable, False
         self.arrangement_clips = []
 
+    def delete_clip(self, clip):
+        self.arrangement_clips.remove(clip)
+
 
 class Song:
     def __init__(self):
@@ -119,6 +122,26 @@ def test_the_take_is_cropped_so_its_file_can_be_read_at_once(rig):
     assert result["recorded_file_path"] == "C:\\Set\\Samples\\Recorded\\0001 MCP capture.wav"
     assert (result["start_time"], result["end_time"], result["clip_index"]) == (750.0, 780.0, 0)
     assert len(song.tracks[1].arrangement_clips) == 1
+
+
+def test_a_take_that_is_not_to_be_kept_is_taken_off_the_track_and_its_file_stays(rig):
+    rs, inst, song = rig
+    song.take = CroppedByLive
+    earlier = Clip("earlier", 100.0, 110.0, "C:\\x.wav")
+    song.tracks[1].arrangement_clips.append(earlier)
+    finish(start(inst))
+    result = finish(inst._cmd_record_arrangement({"action": "stop", "keep": False}))
+    assert result["kept"] is False and result["file_path"].endswith("Crop\\MCP capture.wav")
+    assert song.tracks[1].arrangement_clips == [earlier]              # only its own take went
+    finish(start(inst))                                               # so the same stretch is free again
+    with pytest.raises(ValueError, match="keep"):
+        inst._cmd_record_arrangement({"action": "stop", "keep": "no"})
+
+
+def test_a_kept_take_says_so(rig):
+    rs, inst, song = rig
+    finish(start(inst))
+    assert finish(inst._cmd_record_arrangement({"action": "stop"}))["kept"] is True
 
 
 @pytest.mark.parametrize("take", [Clip, CropFails])

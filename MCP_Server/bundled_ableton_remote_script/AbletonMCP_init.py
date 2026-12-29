@@ -5679,8 +5679,10 @@ class AbletonMCP(ControlSurface):
         return state
 
     def _cmd_record_arrangement(self, params):
-        if set(params) - {"action", "track_index", "track_type", "target_id", "expected_track_name", "start", "length"}:
+        if set(params) - {"action", "track_index", "track_type", "target_id", "expected_track_name", "start", "length", "keep"}:
             raise ValueError("Unknown recording field")
+        if not isinstance(params.get("keep", True), bool):
+            raise ValueError("keep must be true or false")
         action, song = params.get("action"), self._song
         if action not in ("start", "stop"):
             raise ValueError("action must be start or stop")
@@ -5739,6 +5741,7 @@ class AbletonMCP(ControlSurface):
         state = getattr(self, "_recording", None)
         if not state:
             raise ValueError("No recording is running; start one first")
+        keep = params.get("keep", True)
         track = state["track"]
         song.stop_playing()
         waited = {"ticks": 0}
@@ -5756,10 +5759,14 @@ class AbletonMCP(ControlSurface):
                 raise CommandFailure("stale_target", "The recording was made but its clip is no longer on the track")
             clip = min(fresh, key=lambda found: abs(float(found.start_time) - take["start"]))
             path = path_of(clip)
-            extra = {"cropped": bool(take["cropped"] and path and path != take["path"])}
+            extra = {"cropped": bool(take["cropped"] and path and path != take["path"]), "kept": keep}
             if extra["cropped"]:
                 extra["recorded_file_path"] = take["path"]
-            return self._arrangement_record(track, index, clip, file_path=path, from_beat=state["from"], new_clips=take["count"], **extra)
+            record = self._arrangement_record(track, index, clip, file_path=path, from_beat=state["from"], new_clips=take["count"], **extra)
+            if not keep:
+                # The take is this command's own, made a moment ago; its files stay on disk.
+                track.delete_clip(clip)
+            return record
         def stopped():
             if "take" in waited:                       # cropped: Live puts a new clip in its place a tick later
                 waited["settle"] += 1

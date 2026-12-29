@@ -22,6 +22,8 @@ BATCH = 32
 METER_FLOOR_DB, METER_CEILING_DB = -70.0, 6.0          # what Live's meters can show
 LEVEL_TOLERANCE_DB = 0.5
 LEVELS_NOT_CHECKED = "levels (they are read from the meters while Live plays: run the levels action)"
+LOUDNESS_NOT_CHECKED = "loudness (a stretch has to be recorded and measured: run the loudness action)"
+LOUDNESS_TOLERANCE_LU = 0.5
 EXPORTS_NOT_CHECKED = "exports (they are files on disk: run the exports action on the folder they are in)"
 AUTOMATION_BATCH = 8
 AUTOMATION_SAMPLES = 8
@@ -400,10 +402,36 @@ def _clips_wanted(track, tempo):
     return wanted
 
 
+def _check_loudness(check, target, where, tempo, audio_tracks):
+    """How loud the master should be, and where to record to find out."""
+    if not check.keys(target, where, ("lufs", "tolerance", "true_peak_max_dbtp", "from", "seconds", "capture", "device", "parameter"),
+                      ("lufs", "from", "seconds", "capture")):
+        return
+    wanted = target.get("lufs")
+    plain = lambda value: isinstance(value, (int, float)) and not isinstance(value, bool) and -70 <= value <= 0
+    if "lufs" in target and not plain(wanted) and not (isinstance(wanted, list) and len(wanted) == 2 and all(plain(v) for v in wanted)
+                                                       and wanted[0] < wanted[1]):
+        check.bad(where + ".lufs", "must be a loudness from -70 to 0 LUFS, or [low, high]")
+    if "tolerance" in target and check.number(target["tolerance"], where + ".tolerance") and not 0 < target["tolerance"] <= 6:
+        check.bad(where + ".tolerance", "must be above 0 and at most 6 (LU)")
+    if "true_peak_max_dbtp" in target:
+        check.number(target["true_peak_max_dbtp"], where + ".true_peak_max_dbtp", -60, 0)
+    if "from" in target:
+        check.time(target["from"], where + ".from", tempo)
+    if "seconds" in target and check.number(target["seconds"], where + ".seconds") and not 0 < target["seconds"] <= 3600:
+        check.bad(where + ".seconds", "must be above 0 and at most 3600")
+    if "capture" in target and check.text(target["capture"], where + ".capture") and target["capture"] not in audio_tracks:
+        check.bad(where + ".capture", "must name an audio track of this spec: the stretch is recorded onto it (give that track "
+                  "\"input\": \"Resampling\" and \"monitoring\": \"off\")")
+    for key in ("device", "parameter"):
+        if key in target:
+            check.text(target[key], "%s.%s" % (where, key))
+
+
 def _check_track(check, track, where, section, tempo=120.0):
     allowed = {"tracks": ("name", "kind", "color_index", "volume_db", "panning", "mute", "output", "input", "monitoring", "sends", "devices", "level", "clips"),
                "returns": ("name", "color_index", "volume_db", "panning", "mute", "devices", "level"),
-               "master": ("volume_db", "panning", "devices")}[section]
+               "master": ("volume_db", "panning", "devices", "loudness")}[section]
     required = {"tracks": ("name", "kind"), "returns": ("name",), "master": ()}[section]
     if not check.keys(track, where, allowed, required):
         return
@@ -632,6 +660,9 @@ def parse_spec(data):
         names[section] = seen
     if "master" in data:
         _check_track(check, data["master"], "master", "master")
+        if isinstance(data["master"], dict) and "loudness" in data["master"]:
+            audio = set(track.get("name") for track in data.get("tracks", []) if isinstance(track, dict) and track.get("kind") == "audio")
+            _check_loudness(check, data["master"]["loudness"], "master.loudness", nominal, audio)
     not_regular = names["returns"] - names["tracks"]
     for index, locator in check.items(data.get("locators", []), "locators"):
         where = "locators[%d]" % index
@@ -1312,6 +1343,8 @@ def audit(spec, send):
             found += automation_differences(spec, state, live)
     if _level_targets(spec):
         skipped.append(LEVELS_NOT_CHECKED)
+    if (spec["master"] or {}).get("loudness"):
+        skipped.append(LOUDNESS_NOT_CHECKED)
     if spec["exports"]:
         skipped.append(EXPORTS_NOT_CHECKED)
     return _report(spec, state, found, skipped=skipped)
@@ -1549,6 +1582,8 @@ def build(spec, send, sleep=None):
             found += automation_differences(spec, state, live)
     if _level_targets(spec):
         skipped.append(LEVELS_NOT_CHECKED)
+    if (spec["master"] or {}).get("loudness"):
+        skipped.append(LOUDNESS_NOT_CHECKED)
     if spec["exports"]:
         skipped.append(EXPORTS_NOT_CHECKED)
     return _report(spec, state, found, applied, failed, skipped)
@@ -1560,8 +1595,8 @@ def _level_targets(spec):
     return [(section, track, label) for section, track, label in _wanted_tracks(spec) if section != "master" and track.get("level")]
 
 
-def _turn_gain(live, detail, level, change):
-    """Turn a track's gain device by `change` dB. Returns the reason it could not be done, or None."""
+def _gain_to_turn(detail, level):
+    """(device, parameter, its value in dB) of a track's gain device, or the reason it cannot be turned."""
     name, parameter_name = level.get("device", "Level"), level.get("parameter", "Output")
     chain = detail["chain"].get("devices", []) if "error" not in detail["chain"] else []
     devices = [device for device in chain if device.get("name") == name]
@@ -1576,6 +1611,15 @@ def _turn_gain(live, detail, level, change):
     now = _display_number(parameter.get("display"))
     if now is None or now[1] != "db":
         return "'%s' %s reads %r, which is not a level in dB" % (name, parameter_name, parameter.get("display"))
+    return devices[0], parameter, now[0]
+
+
+def _turn_gain(live, detail, level, change):
+    """Turn a track's gain device by `change` dB. Returns the reason it could not be done, or None."""
+    found = _gain_to_turn(detail, level)
+    if isinstance(found, str):
+        return found
+    devices, parameter, now = [found[0]], found[1], (found[2], "db")
     try:
         live.send("set_device_parameter_value", dict(
             _address(detail["row"]), target_id=detail["row"].get("target_id"), device_path=devices[0]["device_path"],
@@ -1680,6 +1724,120 @@ def describe_levels(report):
     return "\n".join(lines)
 
 
+# ── the master's loudness ────────────────────────────────────────────────────
+
+def _measure_take(path):
+    """Loudness of a file Live wrote, read from this machine."""
+    try:
+        from .ears import whole_file
+    except ImportError:
+        raise Refused(["measuring loudness needs the analysis extras: install ableton-mcp[analysis]"])
+    from .integration_tools import server_path
+    try:
+        return whole_file.measure_file(server_path(path or ""))
+    except ValueError as error:
+        raise Refused(["the stretch was recorded but its file could not be read from this machine (%s). If Live runs on another "
+                       "machine the file is there: measure it with ableton-mcp-audio on that machine" % error])
+
+
+def loudness(spec, send, apply=False, sleep=None, measure=None):
+    """Record the master's loudness window onto the capture track and measure
+    it; with apply, turn the master's gain device by the difference and
+    record again. Plays the set to do it."""
+    from . import capture
+    target = (spec["master"] or {}).get("loudness")
+    if not target:
+        raise Refused(["the spec has no loudness target: give the master \"loudness\": {\"lufs\", \"from\", \"seconds\", \"capture\"}"])
+    measure = measure or _measure_take
+    live = _Live(send)
+    state = read_state(spec, live)
+    problems = _problems(spec, state)
+    if state["playing"]:
+        problems.append("Stop playback first: recording starts and stops Live itself")
+    onto, master = state["detail"].get(("track", target["capture"])), state["detail"].get(("master", None))
+    if onto is None:
+        problems.append("the capture track '%s' is not in the set yet; build first" % target["capture"])
+    if apply and master is not None and isinstance(_gain_to_turn(master, target), str):
+        problems.append("master: " + _gain_to_turn(master, target))
+    if problems:
+        raise Refused(problems)
+    wanted = target["lufs"]
+    tolerance = float(target.get("tolerance", LOUDNESS_TOLERANCE_LU))
+    low, high = (float(wanted[0]), float(wanted[1])) if isinstance(wanted, list) else (wanted - tolerance, wanted + tolerance)
+    middle = (low + high) / 2.0
+    start, seconds = beats(target["from"], spec["tempo"] or state["tempo"]), float(target["seconds"])
+    row = {"target_lufs": [low, high], "found_lufs": None, "off_by_lu": None, "true_peak_dbtp": None, "status": "off"}
+
+    def take():
+        try:
+            made = capture.record(lambda command, params: send(command, params),
+                                  {"track_index": onto["row"]["track_index"], "target_id": onto["row"].get("target_id")},
+                                  start, seconds, sleep, keep=False)
+        except capture.Refused as error:
+            raise Refused([str(error)])
+        loud = measure(made.get("file_path"))["loudness"]
+        row["found_lufs"], row["true_peak_dbtp"] = loud.get("integrated_lufs"), loud.get("true_peak_dbtp")
+        row.pop("reason", None)
+        if row["found_lufs"] is None:
+            row["status"], row["off_by_lu"] = "silent", None
+            row["reason"] = "nothing sounded while it recorded: is the capture track's input set to Resampling?"
+        else:
+            row["off_by_lu"] = round(row["found_lufs"] - middle, 2)
+            row["status"] = "ok" if low <= row["found_lufs"] <= high else "off"
+
+    take()
+    applied = []
+    if apply and row["status"] == "off":
+        was, change = row["found_lufs"], round(middle - row["found_lufs"], 2)
+        reason = _turn_gain(live, master, target, change)
+        if reason:
+            row["status"], row["reason"] = "stuck", reason
+        else:
+            take()
+            row["was_lufs"], row["change_db"] = was, change
+            name = "%s %s" % (target.get("device", "Level"), target.get("parameter", "Output"))
+            if row["status"] == "ok":
+                row["status"] = "set"
+            elif row["status"] == "off":
+                moved = row["found_lufs"] - was
+                if abs(moved - change) <= max(1.0, 0.25 * abs(change)):
+                    # It followed the gain and still missed: the material itself is not the same on each pass.
+                    row["reason"] = ("the gain was followed (turned %+.1f dB, moved %+.1f LU) but the stretch differs between passes "
+                                     "by about %.1f LU: record a longer stretch, give a wider range, or run it again"
+                                     % (change, moved, abs(moved - change)))
+                else:
+                    row["reason"] = ("the loudness did not follow the gain (turned %+.1f dB, moved %+.1f LU): something after '%s', "
+                                     "a limiter or compressor, is holding it" % (change, moved, target.get("device", "Level")))
+            if row["found_lufs"] is not None:
+                applied.append({"where": "master", "what": "%s turned by %+.1f dB; the loudness went from %.1f to %.1f LUFS"
+                                % (name, change, was, row["found_lufs"])})
+    limit = target.get("true_peak_max_dbtp")
+    if limit is not None and row["status"] in ("ok", "set") and row["true_peak_dbtp"] is not None and row["true_peak_dbtp"] > limit:
+        row["status"] = "peak"
+        row["reason"] = "the true peak is %+.1f dBTP, over the %+.1f allowed: at this loudness the master needs a limiter" % (row["true_peak_dbtp"], limit)
+    return {"spec": spec["name"], "complete": row["status"] in ("ok", "set"), "window": {"from_beat": start, "seconds": seconds},
+            "loudness": row, "applied": applied}
+
+
+def describe_loudness(report):
+    """A loudness report as lines a person can read."""
+    row = report["loudness"]
+    lines = ["%s: loudness %s (recorded %g s from beat %g)" % (report["spec"] or "session", "matches" if report["complete"] else "does NOT match yet",
+                                                              report["window"]["seconds"], report["window"]["from_beat"])]
+    lines += ["  did   %s: %s" % (item["where"], item["what"]) for item in report["applied"]]
+    wanted = "%.1f to %.1f LUFS" % tuple(row["target_lufs"])
+    if row["found_lufs"] is None:
+        lines.append("  STUCK master: wanted %s; %s" % (wanted, row.get("reason", "")))
+        return "\n".join(lines)
+    off = row["off_by_lu"]
+    verdict = "in range" if row["status"] in ("ok", "set", "peak") else "%.1f LU too %s" % (abs(off), "loud" if off > 0 else "quiet")
+    peak = "" if row["true_peak_dbtp"] is None else ", true peak %.1f dBTP" % row["true_peak_dbtp"]
+    lines.append("  %s master: %.1f LUFS, wanted %s (%s)%s%s" % (
+        "ok   " if row["status"] in ("ok", "set") else "STUCK" if row["status"] == "stuck" else "diff ", row["found_lufs"], wanted, verdict, peak,
+        "; " + row["reason"] if row.get("reason") else ""))
+    return "\n".join(lines)
+
+
 # ── exports ──────────────────────────────────────────────────────────────────
 
 def exports(spec, folder):
@@ -1753,18 +1911,20 @@ def describe(report):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Build the open Live set from a session spec, or audit it against one.")
-    parser.add_argument("action", choices=("audit", "build", "check", "levels", "exports"),
+    parser.add_argument("action", choices=("audit", "build", "check", "levels", "loudness", "exports"),
                         help="audit: compare, change nothing. build: write what differs. check: only check the spec file. "
                              "levels: play the spec's measure window and compare each track's peak with its target. "
+                             "loudness: record the master's loudness window and compare it with the target. "
                              "exports: measure the exported files the spec lists (no Live needed).")
     parser.add_argument("spec", help="path to the spec (JSON)")
     parser.add_argument("--target", help="a named Live from targets.json (default: ABLETON_TARGET or this machine)")
     parser.add_argument("--json", action="store_true", help="print the report as JSON")
-    parser.add_argument("--set", action="store_true", help="with levels: turn each track's gain device to reach its target")
+    parser.add_argument("--set", action="store_true", help="with levels: turn each track's gain device to reach its target; "
+                        "with loudness: turn the master's gain device")
     parser.add_argument("--folder", help="with exports: the folder the exported files are in (default: the spec's own folder)")
     options = parser.parse_args(argv)
-    if options.set and options.action != "levels":
-        parser.error("--set goes with the levels action")
+    if options.set and options.action not in ("levels", "loudness"):
+        parser.error("--set goes with the levels and loudness actions")
     if options.folder and options.action != "exports":
         parser.error("--folder goes with the exports action")
     try:
@@ -1783,6 +1943,8 @@ def main(argv=None):
         connection = server.get_ableton_connection()
         if options.action == "levels":
             report = levels(spec, connection.send_command, apply=options.set)
+        elif options.action == "loudness":
+            report = loudness(spec, connection.send_command, apply=options.set)
         else:
             report = (build if options.action == "build" else audit)(spec, connection.send_command)
     except SpecError as error:
@@ -1791,7 +1953,7 @@ def main(argv=None):
     except Refused as error:
         print("\n".join(["Nothing was written:"] + ["  " + problem for problem in error.problems]), file=sys.stderr)
         return 2
-    print(json.dumps(report, indent=2) if options.json else (describe_levels if options.action == "levels" else describe)(report))
+    print(json.dumps(report, indent=2) if options.json else {"levels": describe_levels, "loudness": describe_loudness}.get(options.action, describe)(report))
     return 0 if report["complete"] else 1
 
 

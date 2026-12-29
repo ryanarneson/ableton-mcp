@@ -200,6 +200,29 @@ class FakeSet:
     def _do_get_session_info(self, params):
         return {"tempo": self.tempo, "track_count": len(self.tracks), "return_track_count": len(self.returns)}
 
+    def _do_record_arrangement(self, params):
+        """The master's loudness is what the set gives (master_lufs) plus whatever its Level device adds."""
+        takes = self.__dict__.setdefault("takes", {})
+        if params["action"] == "start":
+            self.recording, self.playing = (self._at(params, True), params["start"], params["length"]), True
+            return {"recording": True, "track_index": params["track_index"], "from_beat": params["start"]}
+        track, start, length = self.recording
+        self.playing = False
+        gain = sum(device["parameters"][1]["value"] for device in self.master["devices"] if device["name"] == "Level")
+        gain *= getattr(self, "master_follows", 1.0)
+        lufs, peak = getattr(self, "master_lufs", -20.0), getattr(self, "master_peak", -6.0)
+        drift = getattr(self, "master_drift", [])
+        if lufs is not None and len(takes) < len(drift):
+            lufs += drift[len(takes)]
+        path = "C:\\Set\\Samples\\Processed\\Crop\\take %d.wav" % (len(takes) + 1)
+        takes[path] = {"duration_s": length, "loudness": {"integrated_lufs": None if lufs is None else lufs + gain,
+                                                          "true_peak_dbtp": None if lufs is None else peak + gain}}
+        keep = params.get("keep", True)
+        if keep:
+            track["clips"].append({"id": self._id(), "name": "take", "start_time": start, "end_time": start + length, "notes": []})
+        return {"track_index": self.tracks.index(track), "clip_index": 0, "file_path": path, "cropped": True, "kept": keep,
+                "start_time": start, "end_time": start + length}
+
     def _do_get_transport(self, params):
         return {"tempo": self.tempo, "is_playing": self.playing, "current_song_time": self.playhead}
 
