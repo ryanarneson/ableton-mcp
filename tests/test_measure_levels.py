@@ -131,3 +131,10 @@ def test_the_watch_meters_tool_passes_its_fields_through(live):
     assert live.sent[-1] == ("watch_meters", {"action": "start", "tracks": [{"track_index": 1, "track_type": "return"}]})
     call("watch_meters", action="read", reset=True)
     assert live.sent[-1] == ("watch_meters", {"action": "read", "reset": True})
+
+
+def test_playback_starts_from_the_playhead_not_from_lives_start_marker():
+    """Live's plain start plays from its own start marker, which a playhead move does not shift."""
+    live = Live()
+    level_meter.measure(live, seconds=4, start=100.0, sleep=live.sleep)
+    assert dict(live.sent)["start_playback"] == {"from_playhead": True}

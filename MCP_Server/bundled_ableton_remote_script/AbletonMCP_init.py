@@ -49,7 +49,7 @@ EXPECTED_COMMAND_ERRORS = (ValueError, IndexError)
 
 # Bumped whenever the TCP command surface changes; the MCP server compares
 # this to EXPECTED_REMOTE_SCRIPT_VERSION.
-SCRIPT_VERSION = "1.16.2"
+SCRIPT_VERSION = "1.16.3"
 PROTOCOL_VERSION = 1
 
 SCRIPT_CAPABILITIES = [
@@ -1753,7 +1753,7 @@ class AbletonMCP(ControlSurface):
                 clip_index = params.get("clip_index", 0)
                 response["result"] = self._delete_clip(track_index, clip_index)
             elif command_type == "start_playback":
-                response["result"] = self._start_playback()
+                response["result"] = self._start_playback(True) if params.get("from_playhead") else self._start_playback()
             elif command_type == "stop_playback":
                 response["result"] = self._stop_playback()
             elif command_type == "load_instrument_or_effect":
@@ -2039,9 +2039,22 @@ class AbletonMCP(ControlSurface):
         value = finite_number(tempo, "tempo", 20, 999)
         return self._transaction([(self._song, "tempo", value)], lambda: {"tempo": float(self._song.tempo)})
 
-    def _start_playback(self):
-        self._song.start_playing()
-        return DeferredOperation(lambda: {"is_playing": True} if self._song.is_playing else _WAIT_FOR_TICK, max_ticks=20)
+    def _start_playback(self, from_playhead=False):
+        # start_playing() starts at Live's start marker, which a playhead move while stopped does not shift
+        song, marker = self._song, None
+        if from_playhead and hasattr(song, "start_time"):
+            marker = float(song.start_time)
+            song.start_time = float(song.current_song_time)
+            song.start_playing()
+        elif from_playhead: song.continue_playing()
+        else: song.start_playing()
+        def put_back(failed=None):
+            if marker is not None: song.start_time = marker
+        def step():
+            if not song.is_playing: return _WAIT_FOR_TICK
+            put_back()
+            return {"is_playing": True} if marker is None else {"is_playing": True, "start_marker": marker}
+        return DeferredOperation(step, put_back, max_ticks=20)
 
     def _stop_playback(self):
         self._song.stop_playing()
