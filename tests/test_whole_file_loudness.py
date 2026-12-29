@@ -80,7 +80,7 @@ def test_silence_at_the_head_and_tail_is_timed(tmp_path):
 def test_a_silent_file_has_no_loudness_and_is_all_silence(tmp_path):
     report = whole_file.measure_file(write(tmp_path, np.zeros((RATE * 4, 2))))
     assert report["loudness"]["integrated_lufs"] is None and report["loudness"]["true_peak_dbtp"] is None
-    assert report["silence"] == {"head_s": 4.0, "tail_s": 4.0, "threshold_dbfs": -70.0, "all": True}
+    assert report["silence"] == {"head_s": 4.0, "tail_s": 4.0, "tail_zero_s": 4.0, "threshold_dbfs": -70.0, "all": True}
 
 
 def test_the_loudest_three_seconds_are_located(tmp_path):

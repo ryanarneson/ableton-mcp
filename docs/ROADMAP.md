@@ -130,12 +130,16 @@ Still to do:
 - Setting the export range for the user, and gain staging of the master to a loudness target.
 - Audio-to-MIDI conversion.
 
-## Phase 7 — Offline audio preparation
-No Live needed; plain file tools.
-- Extreme time-stretch in the PaulXStretch style, pitch-down, normalise, reverse.
-- Impulse response preparation: trim, fade the tail, normalise, save.
-- Zeroing samples for true silence; the two-sample file for a granular source.
-- File naming checks and the licence log the guides ask for.
+## Phase 7 — Offline audio preparation (done, 86 tools)
+No Live needed; plain file tools. See [audio-preparation.md](audio-preparation.md). `ableton-mcp-audio` gained the actions; the tools are `prepare_audio_file`, `check_file_names` and `licence_log`.
+- Stretch by the Paulstretch method (window, factor, pitch, phrase, filters, a seed so a render can be made again exactly), tape pitch-down, normalise to a peak or a loudness, reverse.
+- Impulse responses: cut at the pop and at the noise floor, or where told for a decay harvested from a finished track; tail faded, peak set.
+- True silence: a stretch of a file zeroed, or a file of zeros; measuring now tells an exactly-zero tail from a very quiet one.
+- Joined files for the two-sample granular technique, with the position of each join.
+- Naming checks by pattern; a licence log (CSV) and a check that every recording in a folder is on record and free to release.
+- Tried on a real file: 4 seconds stretched 200 times with a 3-second window in 8 seconds.
+
+Not built: formant-preserving pitch shift and spectral gating (the guides name iZotope RX and Max for Live for those); a limiter; files longer than about half an hour at 48 kHz stereo, since everything is held in memory.
 
 ## Not planned
 - Live 10 / Python 2.7 support.

@@ -49,7 +49,20 @@ ExpectedClass = Annotated[Optional[str], Field(description="Optional extra check
 # Tools that are carried out by this server through many script commands,
 # rather than being one script command of the same name.
 SERVER_SIDE_TOOLS = frozenset(("audit_session", "build_session", "measure_levels", "stage_levels",
-                              "measure_audio_file", "check_audio_file", "compare_audio_files", "check_exports", "capture_audio"))
+                              "measure_audio_file", "check_audio_file", "compare_audio_files", "check_exports", "capture_audio",
+                              "prepare_audio_file", "check_file_names", "licence_log"))
+
+# prepare_audio_file: the function in ears.prepare, what it reads, and the fields that go with it (the first ones are needed).
+PREPARE_ACTIONS = {
+    "stretch": ("stretch", "source", ("factor",), ("window_s", "semitones", "width", "seed", "start_s", "end_s", "highpass_hz", "lowpass_hz")),
+    "pitch_down": ("pitch_down", "source", ("semitones",), ("start_s", "end_s", "highpass_hz")),
+    "reverse": ("reverse", "source", (), ()),
+    "normalise": ("normalise", "source", (), ("peak_dbfs", "lufs")),
+    "impulse_response": ("impulse_response", "source", (), ("start_s", "length_s", "fade_s", "peak_dbfs")),
+    "silence": ("silence", "source", (), ("start_s", "end_s", "fade_s")),
+    "silent_file": ("silent_file", None, ("seconds",), ("sample_rate", "channels")),
+    "join": ("join", "sources", (), ("equal_parts",)),
+}
 
 DESCRIPTIONS = {
     "get_transport": "Read transport and runtime-supported song settings. Unsupported properties return null with an explanation. No version assumption.",
@@ -180,6 +193,36 @@ DESCRIPTIONS = {
         "its file_path) and measured, the figures of measure_audio_file for that file, with passed and checks when expect is given (as "
         "for check_audio_file). The file is read from the machine running the MCP server: when it cannot be read there "
         "measured is null and not_measured says why. On Windows Live keeps a new recording locked until the set is saved."),
+    "prepare_audio_file": (
+        "Make a new audio file from existing ones, without Live. The source is never changed and nothing is written over a "
+        "file unless replace is true; the new file keeps the source's sample rate and channels and is 24-bit unless "
+        "bit_depth says otherwise. Actions: stretch (factor times longer at the same pitch, attacks dissolved, as "
+        "PaulXStretch does: window_s is the sound in each window, 0.25 by default and 2 to 3 for a smooth bed; semitones "
+        "moves the pitch too; width 'wide' scatters the two sides apart; another seed gives another version; start_s and "
+        "end_s take one phrase; highpass_hz and lowpass_hz filter the result). pitch_down (lowered as tape lowers it, so "
+        "longer: -12 semitones doubles the length; attacks survive). reverse. normalise (to peak_dbfs, -1 unless given, "
+        "or to lufs). impulse_response (cut from just before the pop to where the tail meets the noise floor, tail faded, "
+        "peak at peak_dbfs; or cut at start_s for length_s, for a decay taken from a finished track). silence (a copy with "
+        "the stretch from start_s to end_s made of zeros, fade_s fading into and out of it). silent_file (seconds of "
+        "zeros; no source). join (sources end to end; the answer gives where each part starts in seconds and as a "
+        "position from 0 to 1; equal_parts pads every part to the longest). A field that does not belong to the action is "
+        "refused. Files are on the machine running the MCP server; a source or result is limited to about half an hour "
+        "of 48 kHz stereo. Returns the new file's path, format, length and peak."),
+    "check_file_names": (
+        "Hold the audio files of a folder against a naming convention. allow lists the patterns a name may have (* any "
+        "run of characters, ? any one character; capitals count; without an extension the pattern is held against the "
+        "name before the extension). require lists patterns at least one file must have. Returns passed, unexpected "
+        "(files fitting no pattern) and missing (required patterns no file fits). Reads names only, on the machine "
+        "running the MCP server."),
+    "licence_log": (
+        "Keep and check the record of who made each third-party recording and under which licence: a CSV file, "
+        "licence-log.csv in the folder unless log names another. add puts a file on record (file, author, licence, and "
+        "optionally source and note); a file already there is replaced. list returns the entries. check holds the audio "
+        "files in the folder and the folders below against the log: passed is true when every file is on record and "
+        "none is non-commercial, no-derivatives (a stretched or lowered recording is a derivative) or under terms that "
+        "are not recognised; credits lists the entries whose licence asks for the author to be named. What a licence "
+        "asks is read from its name ('CC BY 4.0', 'CC0', 'own recording', 'Library: NAME') and is a guide for sorting, "
+        "not legal advice."),
     "measure_audio_file": (
         "Measure a whole audio file of any length (an exported track or stem): integrated, short-term and momentary "
         "loudness (LUFS, BS.1770-4), loudness range, true peak (4x oversampled) and where it is, sample peak, RMS, "
@@ -887,6 +930,101 @@ def register_tools(mcp, get_connection):
     ) -> str:
         path, reference = _absolute(path), _absolute(reference, "reference")
         return await with_ears(lambda whole_file: whole_file.compare_files(path, reference))
+
+    @tool
+    async def prepare_audio_file(
+        action: Annotated[Literal["stretch", "pitch_down", "reverse", "normalise", "impulse_response", "silence", "silent_file", "join"],
+                          Field(description="What to make.")],
+        target: Annotated[str, Field(description="Absolute path of the file to write (.wav, .flac, .aif or .aiff).")],
+        source: Annotated[Optional[str], Field(description="Absolute path of the file to read. Not for silent_file and join.")] = None,
+        sources: Annotated[Optional[list[str]], Field(description="join: absolute paths of the files, in order.")] = None,
+        factor: Annotated[Optional[float], Field(description="stretch: how many times longer, 1 to 10000.")] = None,
+        window_s: Annotated[Optional[float], Field(description="stretch: seconds of sound in each window, 0.01 to 10.")] = None,
+        semitones: Annotated[Optional[float], Field(description="pitch_down: below 0, down to -60. stretch: -48 to 48.")] = None,
+        width: Annotated[Optional[Literal["keep", "wide"]], Field(description="stretch: keep the stereo image or scatter it.")] = None,
+        seed: Annotated[Optional[int], Field(description="stretch: a whole number; the same one gives the same file.")] = None,
+        start_s: Annotated[Optional[float], Field(description="Seconds into the source where the action starts.")] = None,
+        end_s: Annotated[Optional[float], Field(description="Seconds into the source where the action ends.")] = None,
+        length_s: Annotated[Optional[float], Field(description="impulse_response: how long to cut, at most 60.")] = None,
+        fade_s: Annotated[Optional[float], Field(description="impulse_response: fade at the end. silence: fade into and out of it.")] = None,
+        highpass_hz: Annotated[Optional[float], Field(description="stretch, pitch_down: high-pass the result here.")] = None,
+        lowpass_hz: Annotated[Optional[float], Field(description="stretch: low-pass the result here.")] = None,
+        peak_dbfs: Annotated[Optional[float], Field(description="normalise, impulse_response: the peak to bring the file to.")] = None,
+        lufs: Annotated[Optional[float], Field(description="normalise: the loudness to bring the file to, instead of a peak.")] = None,
+        seconds: Annotated[Optional[float], Field(description="silent_file: its length, at most 3600.")] = None,
+        sample_rate: Annotated[Optional[int], Field(description="silent_file: 48000 unless given.")] = None,
+        channels: Annotated[Optional[int], Field(description="silent_file: 2 unless given.")] = None,
+        equal_parts: Annotated[Optional[bool], Field(description="join: pad every part to the length of the longest.")] = None,
+        bit_depth: Annotated[Literal[16, 24, 32], Field(description="24 unless given; 32 is floating point.")] = 24,
+        replace: Annotated[bool, Field(description="Write over the target if it exists.")] = False,
+    ) -> str:
+        function, reads, needed, optional = PREPARE_ACTIONS[action]
+        fields = {"factor": factor, "window_s": window_s, "semitones": semitones, "width": width, "seed": seed, "start_s": start_s,
+                  "end_s": end_s, "length_s": length_s, "fade_s": fade_s, "highpass_hz": highpass_hz, "lowpass_hz": lowpass_hz,
+                  "peak_dbfs": peak_dbfs, "lufs": lufs, "seconds": seconds, "sample_rate": sample_rate, "channels": channels,
+                  "equal_parts": equal_parts}
+        for name, value in dict(fields, source=source, sources=sources).items():
+            if value is not None and name not in needed + optional and name != reads:
+                raise ToolError(f"{name} does not go with {action}. Nothing was written.")
+        for name in needed + ((reads,) if reads else ()):
+            if dict(fields, source=source, sources=sources)[name] is None:
+                raise ToolError(f"{action} needs {name}. Nothing was written.")
+        target = _absolute(target, "target")
+        first = [] if reads is None else [_absolute(source, "source")] if reads == "source" else \
+            [[_absolute(path, "sources") for path in sources]]
+        given = {name: fields[name] for name in needed + optional if fields[name] is not None}
+        try:
+            from .ears import prepare
+        except ImportError as error:
+            raise ToolError("Install ableton-mcp[analysis] to prepare audio files") from error
+        try:
+            report = await asyncio.to_thread(lambda: getattr(prepare, function)(*first, target, bit_depth=bit_depth, replace=replace, **given))
+        except ValueError as error:
+            raise ToolError(str(error)) from None
+        return json.dumps(report, allow_nan=False)
+
+    @tool
+    async def check_file_names(
+        folder: Annotated[str, Field(description="Absolute path of the folder, on the machine running the MCP server.")],
+        allow: Annotated[list[str], Field(description="Patterns a file's name may have, e.g. ['TXR_*', 'IR_T?', 'T?_OUT_4min'].")],
+        require: Annotated[Optional[list[str]], Field(description="Patterns at least one file must have.")] = None,
+        recursive: Annotated[bool, Field(description="Also look in the folders below.")] = False,
+    ) -> str:
+        from . import source_files
+        try:
+            return json.dumps(source_files.check_names(_absolute(folder, "folder"), allow, require, recursive))
+        except ValueError as error:
+            raise ToolError(str(error)) from None
+
+    @tool
+    async def licence_log(
+        action: Annotated[Literal["add", "check", "list"], Field(description="add an entry, check the folder against the log, or list the entries.")],
+        folder: Annotated[str, Field(description="Absolute path of the folder holding the recordings, on the machine running the MCP server.")],
+        file: Annotated[Optional[str], Field(description="add: the recording's file name.")] = None,
+        author: Annotated[Optional[str], Field(description="add: who made it.")] = None,
+        licence: Annotated[Optional[str], Field(description="add: e.g. 'CC BY 4.0', 'CC0', 'own recording', 'Library: NAME'.")] = None,
+        source: Annotated[Optional[str], Field(description="add: where it came from, e.g. its web address.")] = None,
+        note: Annotated[Optional[str], Field(description="add: anything else worth keeping.")] = None,
+        log: Annotated[Optional[str], Field(description="Absolute path of the log, if it is not licence-log.csv in the folder.")] = None,
+    ) -> str:
+        from . import source_files
+        entry = {"file": file, "author": author, "licence": licence, "source": source, "note": note}
+        folder = _absolute(folder, "folder")
+        log = _absolute(log, "log") if log is not None else os.path.join(folder, source_files.LOG_NAME)
+        try:
+            if action == "add":
+                for name in ("file", "author", "licence"):
+                    if entry[name] is None:
+                        raise ToolError(f"add needs {name}. Nothing was written.")
+                return json.dumps(source_files.add_licence(log, file, author, licence, source or "", note or ""))
+            for name, value in entry.items():
+                if value is not None:
+                    raise ToolError(f"{name} does not go with {action}.")
+            if action == "list":
+                return json.dumps({"log": log, "entries": source_files.read_licences(log)})
+            return json.dumps(source_files.check_licences(folder, log))
+        except ValueError as error:
+            raise ToolError(str(error)) from None
 
     @tool
     async def check_exports(
