@@ -297,3 +297,11 @@ def test_files_that_do_not_go_together_are_not_joined(tmp_path):
         prepare.join([first, other], out(tmp_path))
     with pytest.raises(ValueError, match="two"):
         prepare.join([first], out(tmp_path))
+
+
+@pytest.mark.parametrize("window_s", [0.1, 0.5, 2.0])
+def test_a_stretch_is_about_as_loud_as_its_source(tmp_path, window_s):
+    noise = 0.1 * np.random.default_rng(2).standard_normal(4 * RATE)
+    data, _ = read(prepare.stretch(write(tmp_path, noise, name="in.wav"), out(tmp_path), factor=6.0, window_s=window_s)["path"])
+    middle = data[2 * RATE:-2 * RATE, 0]
+    assert 20 * np.log10(np.sqrt(np.mean(middle ** 2)) / 0.1) == pytest.approx(0.0, abs=1.5)

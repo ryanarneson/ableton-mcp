@@ -163,6 +163,9 @@ def _paulstretch(data, rate, factor, window_s, random, wide):
     # windows of sound whose timing was scattered add up with a ripple; this takes it out
     level = (1.0 + math.sqrt(0.5)) * 0.5
     ripple = (level - (1.0 - level) * np.cos(np.arange(half) * 2.0 * math.pi / half))[:, None]
+    # Each window is shaped going in and coming out, which costs level: about 4.5 dB with this shape. Put it back.
+    kept = float(np.mean(np.square(window)) * np.mean((np.square(window[:half]) + np.square(window[half:])) * np.square(ripple)))
+    ripple = ripple / math.sqrt(kept)
     total = int(round(frames * factor))
     steps = -(-total // half)
     result = np.zeros((steps * half, channels))

@@ -383,6 +383,8 @@ Once the config file has been set on Claude, and the remote script is running in
 - State a track's MIDI clips and notes in the spec (a drone's one held note), and slow LFOs written as automation: a rate, a low and a high value over a stretch of the song
 - Measure an exported file of any length: loudness (LUFS), loudness range, true peak, format, silence, stereo image and band balance; hold it against the spec's expectations for that export; compare it with a reference at matched loudness (`measure_audio_file`, `check_audio_file`, `compare_audio_files`, `check_exports`, or `ableton-mcp-audio` and `ableton-mcp-session exports` from a terminal)
 - Record a stretch of the set onto an audio track and measure it, with no audio routing outside Live (`capture_audio`)
+- Prepare audio files without Live: extreme stretch in the PaulXStretch manner, tape-style pitch-down, impulse responses, true silence, joined files for granular sources, reverse and normalise (`prepare_audio_file`, or `ableton-mcp-audio` from a terminal; see [docs/audio-preparation.md](docs/audio-preparation.md))
+- Hold a folder of files to a naming convention, and keep a licence log of third-party recordings that says what stands in the way of a release (`check_file_names`, `licence_log`)
 - Set levels to a measured target: a spec gives each track a peak to reach, and `stage_levels` (or `ableton-mcp-session levels --set`) turns its gain device until the meter reads it
 - `get_changes`: what changed in the set since the last look, including edits made by hand in Live
 
@@ -468,6 +470,6 @@ Install `ableton-mcp[audio]` for NumPy-based WAV analysis. Core startup does not
 
 ### Offline analysis and MIDI previews
 
-Install `ableton-mcp[analysis]` to enable `analyze_audio_file` and the whole-file tools `measure_audio_file`, `check_audio_file`, `compare_audio_files`, `check_exports` and `capture_audio`'s measuring (NumPy, SciPy and soundfile). The whole-file tools have no length limit; the limits below are `analyze_audio_file`'s. It reads an existing file without rendering or changing Live. Limits are 128 MiB per file, 120 seconds per selected segment, 6 million decoded samples and 8 channels. Loudness/spectrum measurements are reported separately from heuristic tempo, tonality and mix advice.
+Install `ableton-mcp[analysis]` to enable `analyze_audio_file` and the whole-file tools `measure_audio_file`, `check_audio_file`, `compare_audio_files`, `check_exports`, `capture_audio`'s measuring and `prepare_audio_file` (NumPy, SciPy and soundfile). The whole-file tools have no length limit; the limits below are `analyze_audio_file`'s. It reads an existing file without rendering or changing Live. Limits are 128 MiB per file, 120 seconds per selected segment, 6 million decoded samples and 8 channels. Loudness/spectrum measurements are reported separately from heuristic tempo, tonality and mix advice.
 
 `preview_midi_transform` needs no scientific extras and never accesses Live. It returns transformed copies of at most 10000 supplied notes, preserving extended metadata/IDs. Supported operations are transpose, scale, quantize, swing, offsets, velocity shaping, articulation and deterministic humanization. It does not clear, replace or write a clip.
