@@ -3,8 +3,9 @@
 Live has no export call. An audio track whose input is Resampling records the
 main output (any other input records that instead), and the Remote Script's
 record_arrangement arms it, records and puts everything back. This module
-does the waiting in between and says where in the file the stretch is: Live
-writes a lead-in before the first beat it was asked for.
+does the waiting in between. The file Live writes holds the stretch and
+nothing else. (The new clip's start_marker is its place in the bar, not an
+offset into the file.)
 """
 import math
 import time
@@ -21,8 +22,7 @@ def record(send, track, start, seconds, sleep=None):
     """Record `seconds` from beat `start` onto `track` ({track_index, target_id}).
 
     `send(command, params)` talks to Live. Returns what record_arrangement's
-    stop returns (the new clip and its file_path) with file_start_s and
-    file_end_s, the stretch's place in that file. Live is stopped again and
+    stop returns (the new clip and its file_path). Live is stopped again and
     its playhead, arm states and start marker are back where they were, also
     when the wait is cut short."""
     sleep = sleep or time.sleep
@@ -40,13 +40,4 @@ def record(send, track, start, seconds, sleep=None):
     finally:
         result = send("record_arrangement", {"action": "stop"})
     result["seconds"] = seconds
-    try:
-        clip = send("get_clip_properties", {"track_index": result["track_index"], "location": "arrangement",
-                                            "clip_index": result["clip_index"]})
-        scale = 60.0 / tempo if clip.get("warping", True) else 1.0          # a warped clip's markers are beats
-        result["file_start_s"] = round(float(clip["start_marker"]) * scale, 4)
-        result["file_end_s"] = round(float(clip["end_marker"]) * scale, 4)
-    except Exception as error:
-        result["file_start_s"] = result["file_end_s"] = None
-        result["file_place_unknown"] = str(error)
     return result

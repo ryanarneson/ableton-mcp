@@ -313,4 +313,4 @@ ableton-mcp-audio compare FILE REFERENCE
 
 `compare` gives the loudness difference, the gain that would match the two, and how they differ in six frequency bands, loudness range and stereo width once loudness is out of the picture. The tools are `measure_audio_file`, `check_audio_file` and `compare_audio_files`. All of them read a file of any length in pieces; loudness is BS.1770-4.
 
-To measure a stretch of the set without exporting it, `capture_audio` records it onto an audio track of the set (input: Resampling for the main output) and measures the recording. On Windows Live keeps a new recording open until the set is saved, so the measurement there comes after a save.
+To measure a stretch of the set without exporting it, `capture_audio` records it onto an audio track of the set (input: Resampling for the main output) and measures the recording. On Windows Live keeps a new recording locked until the set is saved, so the measurement there comes after a save.

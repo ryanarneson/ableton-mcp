@@ -25,8 +25,6 @@ class Live:
         if command == "record_arrangement":
             self.recording = False
             return {"track_index": 3, "clip_index": 0, "start_time": 750.0, "end_time": 780.0, "file_path": self.file_path, "from_beat": 750.0}
-        if command == "get_clip_properties":
-            return {"start_marker": 2.0, "end_marker": 32.0, "warping": True, "file_path": self.file_path}
         return {}
 
     def sleep(self, seconds):
@@ -37,21 +35,19 @@ class Live:
 TRACK = {"track_index": 3, "target_id": "abc"}
 
 
-def test_it_records_for_the_time_given_and_says_where_the_sound_is_in_the_file():
+def test_it_records_for_the_time_given_and_returns_the_file():
     live = Live()
     result = capture.record(live, TRACK, start=750.0, seconds=30.0, sleep=live.sleep)
-    assert [command for command, _ in live.sent] == ["get_transport", "record_arrangement", "record_arrangement", "get_clip_properties"]
+    assert [command for command, _ in live.sent] == ["get_transport", "record_arrangement", "record_arrangement"]
     assert live.sent[1][1] == {"action": "start", "track_index": 3, "target_id": "abc", "start": 750.0, "length": 30.5}
     assert live.slept == 30.0 and not live.recording
-    assert result["file_path"] == "/tmp/take.wav" and result["from_beat"] == 750.0
-    assert (result["file_start_s"], result["file_end_s"]) == (2.0, 32.0)      # Live keeps a lead-in before the first beat
+    assert result["file_path"] == "/tmp/take.wav" and result["from_beat"] == 750.0 and result["seconds"] == 30.0
 
 
 def test_the_stretch_is_counted_in_beats_at_the_sets_tempo():
     live = Live(tempo=120.0)
-    result = capture.record(live, TRACK, start=64.0, seconds=30.0, sleep=live.sleep)
+    capture.record(live, TRACK, start=64.0, seconds=30.0, sleep=live.sleep)
     assert live.sent[1][1]["length"] == 61.0
-    assert (result["file_start_s"], result["file_end_s"]) == (1.0, 16.0)      # markers are beats: 2 and 32 at 120 BPM
 
 
 def test_recording_is_stopped_even_when_the_wait_is_cut_short():
@@ -102,9 +98,8 @@ def tool(monkeypatch):
     return connect
 
 
-def test_the_tool_measures_the_part_of_the_file_that_was_asked_for(tmp_path, tool):
-    data = np.concatenate([sine(-6.0, 2.0), sine(-20.0, 30.0)])              # two seconds of lead-in, then the stretch
-    live = tool(Live(file_path=write(tmp_path, stereo(data), name="take.wav")))
+def test_the_tool_measures_the_file_live_wrote(tmp_path, tool):
+    live = tool(Live(file_path=write(tmp_path, stereo(sine(-20.0, 30.0)), name="take.wav")))
     result = json.loads(call("capture_audio", track_index=3, target_id="abc", start=750.0, seconds=30.0))
     assert result["recorded"]["file_path"].endswith("take.wav")
     assert result["measured"]["loudness"]["integrated_lufs"] == pytest.approx(-20.0, abs=0.2)
@@ -112,7 +107,7 @@ def test_the_tool_measures_the_part_of_the_file_that_was_asked_for(tmp_path, too
 
 
 def test_the_tool_can_hold_the_recording_against_expectations(tmp_path, tool):
-    live = tool(Live(file_path=write(tmp_path, stereo(np.concatenate([sine(-6.0, 2.0), sine(-20.0, 30.0)])), name="take.wav")))
+    live = tool(Live(file_path=write(tmp_path, stereo(sine(-20.0, 30.0)), name="take.wav")))
     result = json.loads(call("capture_audio", track_index=3, target_id="abc", start=750.0, seconds=30.0, expect={"lufs": -14}))
     assert result["passed"] is False and [c["check"] for c in result["checks"] if not c["ok"]] == ["lufs"]
 
@@ -120,8 +115,7 @@ def test_the_tool_can_hold_the_recording_against_expectations(tmp_path, tool):
 def test_a_file_live_still_holds_is_reported_with_what_to_do(tmp_path, tool):
     live = tool(Live(file_path=str(tmp_path / "held by live.wav")))
     result = json.loads(call("capture_audio", track_index=3, target_id="abc", start=750.0, seconds=30.0))
-    assert result["measured"] is None and "save the set" in result["not_measured"]
-    assert "start_s=2" in result["not_measured"] and "end_s=32" in result["not_measured"]
+    assert result["measured"] is None and "save the set" in result["not_measured"] and "held by live.wav" in result["not_measured"]
 
 
 def test_a_clock_time_is_turned_into_beats(tmp_path, tool):

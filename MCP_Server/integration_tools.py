@@ -176,11 +176,10 @@ DESCRIPTIONS = {
         "('12:30') to record from, seconds how long (at most 3600). The set is heard while it records and the call "
         "takes that long, plus Live's count-in if one is set. It refuses while Live plays, while another track is armed, "
         "when the stretch on that track is not free, and when the Arrangement loop covers it; afterwards the playhead, "
-        "arm state and start marker are back as they were. The new clip stays on the track. Returns recorded (the clip, "
-        "its file_path, and file_start_s/file_end_s: where the stretch lies in the file, after Live's lead-in) and "
-        "measured, the figures of measure_audio_file for that stretch, with passed and checks when expect is given (as "
+        "arm state and start marker are back as they were. The new clip stays on the track. Returns recorded (the clip and "
+        "its file_path) and measured, the figures of measure_audio_file for that file, with passed and checks when expect is given (as "
         "for check_audio_file). The file is read from the machine running the MCP server: when it cannot be read there "
-        "measured is null and not_measured says why. On Windows Live keeps a new recording open until the set is saved."),
+        "measured is null and not_measured says why. On Windows Live keeps a new recording locked until the set is saved."),
     "measure_audio_file": (
         "Measure a whole audio file of any length (an exported track or stem): integrated, short-term and momentary "
         "loudness (LUFS, BS.1770-4), loudness range, true peak (4x oversampled) and where it is, sample peak, RMS, "
@@ -855,16 +854,14 @@ def register_tools(mcp, get_connection):
             from .ears import whole_file
             if not os.path.isabs(path):
                 raise ValueError("Live gave no file path for the recording")
-            result["measured"] = await asyncio.to_thread(
-                whole_file.measure_file, path, start_s=recorded.get("file_start_s"), end_s=recorded.get("file_end_s"))
+            result["measured"] = await asyncio.to_thread(whole_file.measure_file, path)
         except ImportError:
             result["not_measured"] = "Measuring needs the analysis extras: install ableton-mcp[analysis]."
         except ValueError as error:
-            place = "" if recorded.get("file_start_s") is None else ", start_s=%g, end_s=%g" % (recorded["file_start_s"], recorded["file_end_s"])
             result["not_measured"] = (
                 "The recording was made but its file could not be read from the machine running the MCP server (%s). On Windows "
-                "Live keeps a new recording open until the set is saved: save the set, then call measure_audio_file with path=%r%s. "
-                "If Live runs on another machine, the file is on that machine." % (error, recorded.get("file_path"), place))
+                "Live keeps a new recording locked until the set is saved: save the set, then call measure_audio_file with path=%r. "
+                "If Live runs on another machine, the file is on that machine." % (error, recorded.get("file_path")))
         if want is not None and result["measured"] is not None:
             judged = export_checks.judge(result["measured"], want)
             result.update(passed=judged["passed"], checks=judged["checks"])
